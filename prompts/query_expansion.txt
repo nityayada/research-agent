@@ -1,0 +1,12 @@
+Given a research topic, generate {n} related search queries that would help discover relevant academic papers on arXiv.
+
+Rules:
+- Each query should be a concise phrase or sentence, not the original topic itself.
+- Queries should cover different angles: methods, applications, problem statements, survey terms.
+- Do NOT drift too far from the original topic.
+- Output only a JSON array of strings.
+
+Original topic:
+"{topic}"
+
+Generate {n} related queries.
