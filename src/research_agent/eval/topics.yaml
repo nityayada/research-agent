@@ -1,0 +1,32 @@
+# Evaluation reference topics.
+# must_have_papers: arXiv IDs (version suffix optional) that a good landscape must include.
+# expected_themes: theme-name fragments (case-insensitive substring match).
+# min_papers: minimum selected-paper count for the topic to pass the size check.
+topics:
+  - name: "RAG"
+    must_have_papers:
+      - "2005.11401" # Lewis et al., Retrieval-Augmented Generation
+      - "2004.04906" # Karpukhin et al., Dense Passage Retrieval
+    expected_themes:
+      - "retrieval"
+      - "evaluation"
+      - "generation"
+    min_papers: 10
+
+  - name: "LoRA"
+    must_have_papers:
+      - "2106.09685" # Hu et al., LoRA: Low-Rank Adaptation
+    expected_themes:
+      - "fine-tuning"
+      - "adaptation"
+      - "efficiency"
+    min_papers: 8
+
+  - name: "Diffusion Models"
+    must_have_papers:
+      - "2006.11239" # Ho et al., Denoising Diffusion Probabilistic Models
+    expected_themes:
+      - "diffusion"
+      - "sampling"
+      - "generation"
+    min_papers: 8

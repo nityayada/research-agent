@@ -1,0 +1,22 @@
+{
+  "topic": "RAG",
+  "selected": [
+    {"paper_id": "2005.11401", "title": "Retrieval-Augmented Generation", "role": "core_method", "categories": ["cs.CL"]},
+    {"paper_id": "2004.04906", "title": "Dense Passage Retrieval", "role": "foundational", "categories": ["cs.CL"]},
+    {"paper_id": "9999.99999", "title": "Unrelated Vision Paper", "role": "application", "categories": ["cs.CV"]}
+  ],
+  "insights": [
+    {"paper_id": "2005.11401", "problem": "p", "research_question": "q", "key_idea": "k", "method": "m", "architecture": "a", "evidence": [{"claim": "c"}]},
+    {"paper_id": "2004.04906", "problem": "p", "research_question": "", "key_idea": "k", "method": "", "architecture": "a", "evidence": []},
+    {"paper_id": "9999.99999", "problem": "", "research_question": "", "key_idea": "", "method": "", "architecture": "", "evidence": []}
+  ],
+  "themes": [
+    {"theme": "Retrieval Quality", "papers": ["2005.11401"]},
+    {"theme": "Evaluation Methods", "papers": ["2004.04906"]}
+  ],
+  "timeline": [
+    {"year": 2020, "paper_id": "2004.04906"},
+    {"year": 2020, "paper_id": "2005.11401"},
+    {"year": 2023, "paper_id": "9999.99999"}
+  ]
+}
