@@ -1,0 +1,39 @@
+"""Unit tests for embedding ranker (mocked)."""
+
+
+from unittest.mock import MagicMock, patch
+
+from research_agent.models.schemas import PaperMetadata
+from research_agent.ranking.semantic_ranker import EmbeddingRanker
+
+
+def test_embedder_init():
+    embedder = EmbeddingRanker(model_name="all-MiniLM-L6-v2")
+    assert embedder.model_name == "all-MiniLM-L6-v2"
+
+
+def test_embedder_rank():
+    papers = [
+        PaperMetadata(paper_id="1", title="RAG paper", abstract="retrieval augmented generation"),
+        PaperMetadata(paper_id="2", title="Other paper", abstract="something else"),
+    ]
+
+    # Topic embedding [1,0,0], first paper [0.9,0.1,0.1], second [0.1,0.1,0.9]
+    mock_embeddings = [[1.0, 0.0, 0.0], [0.9, 0.1, 0.1], [0.1, 0.1, 0.9]]
+
+    mock_model = MagicMock()
+    mock_model.encode = MagicMock(return_value=mock_embeddings)
+
+    with patch("research_agent.ranking.semantic_ranker.SentenceTransformer", return_value=mock_model):
+        embedder = EmbeddingRanker()
+        result = embedder.rank(papers, topic="RAG")
+
+    assert len(result) == 2
+    assert result[0].paper_id == "1"
+    assert papers[0].semantic_score is not None
+
+
+def test_embedder_rank_empty():
+    embedder = EmbeddingRanker()
+    result = embedder.rank([], topic="RAG")
+    assert result == []
