@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+from research_agent.llm.client import LLMClient
+from research_agent.models.schemas import PaperInsight, Relationship, ResearchTheme
+
+_THEME_PROMPT = """Given a set of research papers with their extracted insights, identify the major research themes that emerge across them.
+
+Papers:
+{papers_json}
+
+For each theme, identify:
+- A concise theme name
+- A brief description
+- Which papers belong to this theme
+- Key concepts associated with this theme
+
+Return a JSON array of theme objects."""
+
+_RELATIONSHIP_PROMPT = """Given a set of research papers with their extracted insights, identify meaningful relationships between pairs of papers.
+
+Papers:
+{papers_json}
+
+For each pair of papers that have a relationship, identify:
+- The source paper ID
+- The target paper ID
+- The relationship type (introduces, extends, improves, builds_on, compares_with, evaluates, addresses, alternative_to)
+- A confidence score
+- Brief evidence
+
+Return a JSON array of relationship objects."""
+
+
+async def detect_themes(
+    insights: list[PaperInsight],
+) -> list[ResearchTheme]:
+    client = LLMClient()
+
+    papers_json = [
+        {
+            "paper_id": i.paper_id,
+            "title": i.title,
+            "method": i.method,
+            "research_area": i.research_area,
+            "key_idea": i.key_idea,
+            "paper_role": i.paper_role.value if i.paper_role else None,
+            "related_concepts": i.related_concepts,
+        }
+        for i in insights
+    ]
+
+    try:
+        result = await client.complete_json(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are an academic research analyst that identifies research themes across papers.",
+                },
+                {
+                    "role": "user",
+                    "content": _THEME_PROMPT.format(
+                        papers_json=__import__("json").dumps(papers_json, indent=2)
+                    ),
+                },
+            ],
+            response_schema={
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "theme": {"type": "string"},
+                        "description": {"type": "string"},
+                        "papers": {"type": "array", "items": {"type": "string"}},
+                        "concepts": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["theme", "description", "papers", "concepts"],
+                },
+            },
+            max_tokens=4096,
+            temperature=0.3,
+            retries=3,
+        )
+
+        return [
+            ResearchTheme(
+                theme=t.get("theme", ""),
+                description=t.get("description", ""),
+                papers=t.get("papers", []),
+                concepts=t.get("concepts", []),
+            )
+            for t in result
+        ]
+    except Exception:  # noqa: BLE001
+        return _fallback_themes(insights)
+
+
+def _fallback_themes(insights: list[PaperInsight]) -> list[ResearchTheme]:
+    themes: dict[str, set] = {}
+    for insight in insights:
+        area = (
+            insight.research_area[0]
+            if insight.research_area
+            else insight.paper_role.value
+            if insight.paper_role
+            else "general"
+        )
+        if area not in themes:
+            themes[area] = set()
+        themes[area].add(insight.paper_id)
+
+    return [
+        ResearchTheme(
+            theme=theme_name,
+            description=f"Papers related to {theme_name}",
+            papers=list(papers),
+            concepts=[],
+        )
+        for theme_name, papers in themes.items()
+    ]
+
+
+async def detect_relationships(
+    insights: list[PaperInsight],
+) -> list[Relationship]:
+    client = LLMClient()
+
+    papers_json = [
+        {
+            "paper_id": i.paper_id,
+            "title": i.title,
+            "method": i.method,
+            "key_idea": i.key_idea,
+            "main_contribution": i.main_contribution,
+            "research_area": i.research_area,
+            "related_concepts": i.related_concepts,
+        }
+        for i in insights
+    ]
+
+    try:
+        result = await client.complete_json(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are an academic research analyst that identifies relationships between papers.",
+                },
+                {
+                    "role": "user",
+                    "content": _RELATIONSHIP_PROMPT.format(
+                        papers_json=__import__("json").dumps(papers_json, indent=2)
+                    ),
+                },
+            ],
+            response_schema={
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string"},
+                        "relation": {
+                            "type": "string",
+                            "enum": [
+                                "introduces",
+                                "extends",
+                                "improves",
+                                "builds_on",
+                                "compares_with",
+                                "evaluates",
+                                "addresses",
+                                "alternative_to",
+                            ],
+                        },
+                        "target": {"type": "string"},
+                        "confidence": {"type": "number"},
+                        "evidence": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["source", "relation", "target", "confidence"],
+                },
+            },
+            max_tokens=4096,
+            temperature=0.2,
+            retries=3,
+        )
+
+        return [
+            Relationship(
+                source=r.get("source", ""),
+                relation=r.get("relation", "addresses"),
+                target=r.get("target", ""),
+                confidence=r.get("confidence", 0.0),
+                evidence=[
+                    e if isinstance(e, dict) else {"claim": str(e)}
+                    for e in r.get("evidence", [])
+                ],
+            )
+            for r in result
+        ]
+    except Exception:  # noqa: BLE001
+        return _fallback_relationships(insights)
+
+
+def _fallback_relationships(insights: list[PaperInsight]) -> list[Relationship]:
+    relationships: list[Relationship] = []
+    for i, insight in enumerate(insights):
+        for j, other in enumerate(insights):
+            if i >= j:
+                continue
+            if set(insight.research_area) & set(other.research_area):
+                relationships.append(
+                    Relationship(
+                        source=insight.paper_id,
+                        relation="addresses",
+                        target=other.paper_id,
+                        confidence=0.5,
+                        evidence=[],
+                    )
+                )
+    return relationships
