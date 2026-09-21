@@ -189,8 +189,7 @@ async def detect_relationships(
                 target=r.get("target", ""),
                 confidence=r.get("confidence", 0.0),
                 evidence=[
-                    e if isinstance(e, dict) else {"claim": str(e)}
-                    for e in r.get("evidence", [])
+                    e if isinstance(e, dict) else {"claim": str(e)} for e in r.get("evidence", [])
                 ],
             )
             for r in result
