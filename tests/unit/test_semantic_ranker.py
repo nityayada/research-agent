@@ -1,6 +1,5 @@
 """Unit tests for embedding ranker (mocked)."""
 
-
 from unittest.mock import MagicMock, patch
 
 from research_agent.models.schemas import PaperMetadata
@@ -24,7 +23,9 @@ def test_embedder_rank():
     mock_model = MagicMock()
     mock_model.encode = MagicMock(return_value=mock_embeddings)
 
-    with patch("research_agent.ranking.semantic_ranker.SentenceTransformer", return_value=mock_model):
+    with patch(
+        "research_agent.ranking.semantic_ranker.SentenceTransformer", return_value=mock_model
+    ):
         embedder = EmbeddingRanker()
         result = embedder.rank(papers, topic="RAG")
 

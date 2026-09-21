@@ -39,14 +39,22 @@ async def llm_rerank(
             "title": p.title,
             "abstract": p.abstract[:500],
         }
-        for p in papers[:top_k * 2]
+        for p in papers[: top_k * 2]
     ]
 
     try:
         result = await client.complete_json(
             messages=[
-                {"role": "system", "content": "You are an academic research assistant that ranks papers."},
-                {"role": "user", "content": _RERANK_PROMPT.format(topic=topic, papers_json=__import__("json").dumps(papers_json, indent=2))},
+                {
+                    "role": "system",
+                    "content": "You are an academic research assistant that ranks papers.",
+                },
+                {
+                    "role": "user",
+                    "content": _RERANK_PROMPT.format(
+                        topic=topic, papers_json=__import__("json").dumps(papers_json, indent=2)
+                    ),
+                },
             ],
             response_schema={
                 "type": "array",
@@ -57,7 +65,15 @@ async def llm_rerank(
                         "relevance": {"type": "number"},
                         "role": {
                             "type": "string",
-                            "enum": ["foundational", "core_method", "major_improvement", "survey", "evaluation", "application", "recent_direction"],
+                            "enum": [
+                                "foundational",
+                                "core_method",
+                                "major_improvement",
+                                "survey",
+                                "evaluation",
+                                "application",
+                                "recent_direction",
+                            ],
                         },
                         "reason": {"type": "string"},
                     },

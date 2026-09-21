@@ -40,9 +40,9 @@ class EmbeddingRanker:
         scores: list[float] = []
         for emb in paper_embs:
             paper_np = np.array(emb)
-            similarity = float(np.dot(topic_np, paper_np) / (
-                np.linalg.norm(topic_np) * np.linalg.norm(paper_np)
-            ))
+            similarity = float(
+                np.dot(topic_np, paper_np) / (np.linalg.norm(topic_np) * np.linalg.norm(paper_np))
+            )
             scores.append(similarity)
 
         normalized = normalize_scores(scores)

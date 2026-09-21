@@ -19,7 +19,9 @@ def combine_scores(
         semantic = paper.semantic_score if paper.semantic_score is not None else 0.0
         paper.combined_score = bm25 * bm25_weight + semantic * semantic_weight
 
-    papers.sort(key=lambda p: p.combined_score if p.combined_score is not None else 0.0, reverse=True)
+    papers.sort(
+        key=lambda p: p.combined_score if p.combined_score is not None else 0.0, reverse=True
+    )
     return papers
 
 

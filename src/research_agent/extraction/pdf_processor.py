@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlretrieve
+
+import fitz
+
+from research_agent.config.settings import settings
+from research_agent.models.schemas import PaperMetadata
+
+
+def download_pdf(pdf_url: str, dest: Path | None = None) -> Path:
+    if dest is None:
+        dest = settings.DATA_DIR / f"{Path(pdf_url).stem}.pdf"
+
+    settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    url = pdf_url if pdf_url.startswith("http") else f"https://arxiv.org{pdf_url}"
+
+    try:
+        urlretrieve(url, str(dest))
+    except URLError as exc:
+        raise RuntimeError(f"Failed to download PDF from {pdf_url}: {exc}")
+
+    return dest
+
+
+def parse_pdf(pdf_path: Path | str) -> dict:
+    path = Path(pdf_path)
+    if not path.exists():
+        raise FileNotFoundError(f"PDF not found: {path}")
+
+    doc = fitz.open(str(path))
+
+    metadata = {
+        "title": doc.metadata.get("title", ""),
+        "author": doc.metadata.get("author", ""),
+        "subject": doc.metadata.get("subject", ""),
+        "pages": len(doc),
+        "created": doc.metadata.get("creationDate", ""),
+        "modified": doc.metadata.get("modDate", ""),
+    }
+
+    sections: list[dict] = []
+    all_text = ""
+    page_texts: list[str] = []
+    tables: list[dict] = []
+    figures: list[dict] = []
+    captions: list[str] = []
+
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        text = page.get_text("text")
+        page_texts.append(text)
+        all_text += text + "\n"
+
+        blocks = page.get_text("dict")["blocks"]
+        for block in blocks:
+            if block["type"] == 1:
+                figures.append(
+                    {
+                        "page": page_num + 1,
+                        "type": "image",
+                        "bbox": block["bbox"],
+                    }
+                )
+            elif block["type"] == 0:
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        text_span = span["text"].strip()
+                        if text_span and "Table" in text_span:
+                            tables.append(
+                                {
+                                    "page": page_num + 1,
+                                    "text": text_span,
+                                }
+                            )
+
+        page_sections = _extract_sections(text, page_num + 1)
+        sections.extend(page_sections)
+
+    for text in page_texts:
+        for stripped in text.split("\n"):
+            stripped = stripped.strip()
+            if stripped and (stripped.startswith(("Figure", "Fig.", "Table"))):
+                captions.append(stripped)
+
+    doc.close()
+
+    return {
+        "metadata": metadata,
+        "text": all_text,
+        "page_texts": page_texts,
+        "sections": sections,
+        "tables": tables,
+        "figures": figures,
+        "captions": captions,
+        "page_count": len(page_texts),
+        "source_path": str(path),
+    }
+
+
+def _extract_sections(text: str, page_num: int) -> list[dict]:
+    sections: list[dict] = []
+    current_section: str | None = None
+    current_lines: list[str] = []
+
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if stripped.isupper() and 3 < len(stripped) < 80:
+            if current_section:
+                sections.append(
+                    {
+                        "title": current_section,
+                        "content": " ".join(current_lines),
+                        "page": page_num,
+                    }
+                )
+            current_section = stripped
+            current_lines = []
+        else:
+            current_lines.append(stripped)
+
+    if current_section:
+        sections.append(
+            {
+                "title": current_section,
+                "content": " ".join(current_lines),
+                "page": page_num,
+            }
+        )
+
+    return sections
+
+
+def check_quality(parsed: dict) -> dict:
+    text = parsed["text"]
+    page_count = parsed["page_count"]
+    sections = parsed["sections"]
+
+    text_length = len(text)
+    section_count = len(sections)
+
+    quality = {
+        "text_length": text_length,
+        "section_count": section_count,
+        "page_count": page_count,
+        "sufficient_text": text_length > 500,
+        "sufficient_sections": section_count >= 2,
+        "passed": text_length > 500 and section_count >= 2,
+    }
+
+    return quality
+
+
+def ocr_fallback(pdf_path: Path | str) -> dict:
+    import pytesseract
+    from PIL import Image
+
+    path = Path(pdf_path)
+    doc = fitz.open(str(path))
+    all_text = ""
+
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        pix = page.get_pixmap(dpi=300)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        text = pytesseract.image_to_string(img)
+        all_text += text + "\n"
+
+    doc.close()
+
+    return {
+        "text": all_text,
+        "source_path": str(path),
+        "method": "ocr",
+    }
+
+
+def process_paper(paper: PaperMetadata) -> dict:
+    if not paper.pdf_url:
+        raise ValueError(f"No PDF URL for paper {paper.paper_id}")
+
+    pdf_path = download_pdf(paper.pdf_url)
+
+    try:
+        parsed = parse_pdf(pdf_path)
+        quality = check_quality(parsed)
+
+        if not quality["passed"]:
+            try:
+                ocr_result = ocr_fallback(pdf_path)
+                parsed["text"] = ocr_result["text"]
+                parsed["ocr_used"] = True
+            except Exception:  # noqa: BLE001
+                parsed["ocr_failed"] = True
+
+        return parsed
+    except Exception:  # noqa: BLE001
+        try:
+            ocr_result = ocr_fallback(pdf_path)
+            return ocr_result
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Failed to process paper {paper.paper_id}: {exc}")
+
+
+def extract_paper_document(parsed: dict) -> dict:
+    return {
+        "paper_id": parsed.get("metadata", {}).get("title", ""),
+        "title": parsed.get("metadata", {}).get("title", ""),
+        "metadata": parsed.get("metadata", {}),
+        "text": parsed.get("text", ""),
+        "page_texts": parsed.get("page_texts", []),
+        "sections": parsed.get("sections", []),
+        "tables": parsed.get("tables", []),
+        "figures": parsed.get("figures", []),
+        "captions": parsed.get("captions", []),
+        "page_count": parsed.get("page_count", 0),
+        "ocr_used": parsed.get("ocr_used", False),
+    }

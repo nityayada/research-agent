@@ -30,7 +30,12 @@ def test_normalize_scores_empty():
 @pytest.mark.asyncio
 async def test_bm25_rank():
     papers = [
-        PaperMetadata(paper_id="1", title="RAG paper", authors=["A"], abstract="retrieval augmented generation"),
+        PaperMetadata(
+            paper_id="1",
+            title="RAG paper",
+            authors=["A"],
+            abstract="retrieval augmented generation",
+        ),
         PaperMetadata(paper_id="2", title="Other paper", authors=["B"], abstract="something else"),
     ]
     ranked = await bm25_rank(papers, topic="RAG")
@@ -42,9 +47,16 @@ async def test_bm25_rank():
 @pytest.mark.asyncio
 async def test_bm25_rank_top_k():
     papers = [
-        PaperMetadata(paper_id="1", title="RAG paper", authors=["A"], abstract="retrieval augmented generation"),
+        PaperMetadata(
+            paper_id="1",
+            title="RAG paper",
+            authors=["A"],
+            abstract="retrieval augmented generation",
+        ),
         PaperMetadata(paper_id="2", title="Other paper", authors=["B"], abstract="something else"),
-        PaperMetadata(paper_id="3", title="RAG again", authors=["C"], abstract="retrieval augmented"),
+        PaperMetadata(
+            paper_id="3", title="RAG again", authors=["C"], abstract="retrieval augmented"
+        ),
     ]
     ranked = await bm25_rank(papers, topic="RAG", top_k=2)
     assert len(ranked) == 2
