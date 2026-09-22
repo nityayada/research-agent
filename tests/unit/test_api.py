@@ -22,6 +22,8 @@ def _final_state() -> dict:
             "sources": [],
         },
         "selected_papers": [],
+        "errors": ["parse bad-id: pdf corrupt"],
+        "run_metadata": {"raw_count": 10, "candidate_count": 8, "failed_papers": ["bad-id"]},
     }
 
 
@@ -49,6 +51,8 @@ def test_submit_and_poll_to_completed():
         status = _wait_for(client, research_id)
         assert status["topic"] == "RAG"
         assert status["progress"] == 1.0
+        assert status["errors"] == ["parse bad-id: pdf corrupt"]
+        assert status["run_metadata"]["candidate_count"] == 8
 
         landscape = client.get(f"/research/{research_id}/landscape")
         assert landscape.status_code == 200

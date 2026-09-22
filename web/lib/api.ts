@@ -12,6 +12,8 @@ export interface JobStatus {
   stage: string;
   progress: number;
   error: string | null;
+  errors: string[];
+  run_metadata: Record<string, number | string | string[]>;
 }
 
 export interface KeyPaper {

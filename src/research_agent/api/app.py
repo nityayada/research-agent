@@ -26,6 +26,8 @@ class JobStatus(BaseModel):
     stage: str
     progress: float
     error: str | None = None
+    errors: list[str] = Field(default_factory=list)
+    run_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 def _dump_paper(paper: Any) -> dict:
@@ -49,6 +51,8 @@ def create_app() -> FastAPI:
         try:
             final = await run_research(topic, run_id=research_id)
             job["result"] = final
+            job["errors"] = list(final.get("errors", []))
+            job["run_metadata"] = dict(final.get("run_metadata", {}))
             job["status"] = "completed"
             job["stage"] = "completed"
             job["progress"] = 1.0
@@ -67,6 +71,8 @@ def create_app() -> FastAPI:
             "stage": "queued",
             "progress": 0.0,
             "error": None,
+            "errors": [],
+            "run_metadata": {},
             "result": None,
         }
         asyncio.get_running_loop().create_task(_run_job(research_id, req.topic))
@@ -88,6 +94,8 @@ def create_app() -> FastAPI:
             stage=job["stage"],
             progress=job["progress"],
             error=job["error"],
+            errors=list(job.get("errors", [])),
+            run_metadata=dict(job.get("run_metadata", {})),
         )
 
     @app.get("/research/{research_id}/landscape")
