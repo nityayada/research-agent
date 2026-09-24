@@ -3,6 +3,10 @@
 dev: ## Start backend + UI together (Ctrl+C stops both)
 	trap 'kill 0' INT TERM; \
 	PYTHONPATH=src uv run uvicorn research_agent.api.app:app --host 127.0.0.1 --port 8000 & \
+	for i in $$(seq 1 60); do \
+		curl -sf http://127.0.0.1:8000/docs >/dev/null 2>&1 && break; \
+		sleep 1; \
+	done; \
 	(cd web && npm run dev) & \
 	wait
 
