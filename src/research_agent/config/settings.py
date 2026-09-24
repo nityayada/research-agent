@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     # ArXiv
     ARXIV_MAX_RESULTS: int = 50
     ARXIV_DELAY: float = 3.0
+    # Contact email for the arXiv User-Agent header (arXiv ToU asks for
+    # identification so sysadmins can reach out instead of blocking).
+    ARXIV_CONTACT_EMAIL: str | None = None
 
     # Ranking
     BM25_WEIGHT: float = 0.4
@@ -40,6 +43,13 @@ class Settings(BaseSettings):
 
     # Observability
     LOG_LEVEL: str = "INFO"
+
+    @property
+    def arxiv_user_agent(self) -> str:
+        base = "ResearchAgent/1.0"
+        if self.ARXIV_CONTACT_EMAIL:
+            return f"{base} (mailto:{self.ARXIV_CONTACT_EMAIL})"
+        return base
 
     @property
     def llm_client_kwargs(self) -> dict:

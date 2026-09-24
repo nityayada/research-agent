@@ -29,8 +29,9 @@ _ARXIV_NS = "http://arxiv.org/schemas/atom"
 
 # HTTP statuses that mean "slow down", not "bad request".
 _RATE_LIMIT_STATUS = {406, 429, 503}
-# One long pause before the single retry of a rate-limited request.
-_RATE_LIMIT_BACKOFF = 60.0
+# Exponential backoff for rate-limited requests: 30s, 60s, then give up.
+_RATE_LIMIT_BACKOFF_BASE = 30.0
+_RATE_LIMIT_ATTEMPTS = 3
 
 
 class FeedFetchError(Exception):
@@ -48,12 +49,16 @@ def _clean(text: str | None) -> str:
     return " ".join((text or "").split())
 
 
-def _build_query_url(query: str, max_results: int) -> str:
+def _build_query_url(query: str, max_results: int, start: int = 0) -> str:
+    # NOTE on arXiv ToU "pagination slicing" (1,000-2,000 per page): that rule
+    # targets bulk harvesting. We run relevance-ranked *search*, where small
+    # slices are politer to the servers, so callers request 25/page and page
+    # further with `start` only when more results are actually needed.
     params = (
         f"search_query={quote_plus(query)}"
         f"&id_list="
         f"&sortBy=relevance&sortOrder=descending"
-        f"&start=0&max_results={max_results}"
+        f"&start={start}&max_results={max_results}"
     )
     return f"{API_BASE}?{params}"
 
@@ -72,7 +77,9 @@ def _find_curl() -> str | None:
             continue
         seen.add(candidate)
         try:
-            proc = subprocess.run([candidate, "--version"], capture_output=True, timeout=10, check=False)
+            proc = subprocess.run(
+                [candidate, "--version"], capture_output=True, timeout=10, check=False
+            )
             if proc.returncode == 0:
                 return candidate
         except (OSError, subprocess.SubprocessError):
@@ -86,7 +93,17 @@ def _fetch_feed_xml(url: str) -> str:
         raise RuntimeError("curl is required for arXiv discovery but was not found on PATH")
     try:
         proc = subprocess.run(
-            [curl, "-sS", "--max-time", str(CURL_TIMEOUT), "-w", "\n%{http_code}", url],
+            [
+                curl,
+                "-sS",
+                "-A",
+                settings.arxiv_user_agent,
+                "--max-time",
+                str(CURL_TIMEOUT),
+                "-w",
+                "\n%{http_code}",
+                url,
+            ],
             capture_output=True,
             text=True,
             timeout=CURL_TIMEOUT + 10,
@@ -162,25 +179,25 @@ def _entry_to_paper(entry: dict, fetched_at: datetime | None = None) -> PaperMet
     )
 
 
-async def _fetch_query(query: str, max_results: int) -> list[PaperMetadata]:
-    url = _build_query_url(query, max_results)
+async def _fetch_query(query: str, max_results: int, start: int = 0) -> list[PaperMetadata]:
+    url = _build_query_url(query, max_results, start)
     xml_text = await asyncio.to_thread(_fetch_feed_xml, url)
     fetched_at = datetime.now(UTC)
     return [_entry_to_paper(e, fetched_at) for e in _parse_feed(xml_text)]
 
 
-async def search_arxiv(query: str, max_results: int = 25) -> list[PaperMetadata]:
+async def search_arxiv(query: str, max_results: int = 25, start: int = 0) -> list[PaperMetadata]:
     delay = settings.ARXIV_DELAY
-    for attempt in range(3):
+    for attempt in range(_RATE_LIMIT_ATTEMPTS):
         try:
-            return await _fetch_query(query, max_results)
+            return await _fetch_query(query, max_results, start)
         except FeedFetchError as exc:
-            if exc.status in _RATE_LIMIT_STATUS and attempt == 0:
-                await asyncio.sleep(_RATE_LIMIT_BACKOFF)
+            if exc.status in _RATE_LIMIT_STATUS and attempt < _RATE_LIMIT_ATTEMPTS - 1:
+                await asyncio.sleep(_RATE_LIMIT_BACKOFF_BASE * (2**attempt))
                 continue
             raise
         except Exception:
-            if attempt < 2:
+            if attempt < _RATE_LIMIT_ATTEMPTS - 1:
                 await asyncio.sleep(delay * (attempt + 1))
             else:
                 raise

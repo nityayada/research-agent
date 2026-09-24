@@ -51,6 +51,12 @@ def test_build_query_url():
     assert "search_query=RAG" in url
     assert "max_results=25" in url
     assert "sortBy=relevance" in url
+    assert "start=0" in url
+
+
+def test_build_query_url_start_offset():
+    url = _build_query_url("RAG", 25, start=25)
+    assert "start=25" in url
 
 
 def test_parse_feed():
@@ -137,11 +143,11 @@ async def test_rate_limited_request_backs_off_then_succeeds():
     ):
         papers = await search_arxiv("RAG", max_results=5)
     assert len(papers) == 2
-    assert sleeps == [60.0]
+    assert sleeps == [30.0]
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_retried_only_once():
+async def test_rate_limit_uses_exponential_backoff():
     sleeps: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
@@ -156,7 +162,7 @@ async def test_rate_limit_retried_only_once():
         pytest.raises(FeedFetchError),
     ):
         await search_arxiv("RAG", max_results=5)
-    assert sleeps == [60.0]
+    assert sleeps == [30.0, 60.0]
 
 
 @pytest.mark.asyncio
@@ -206,3 +212,22 @@ def test_fetch_error_message_format():
     err = FeedFetchError("http://x", 406)
     assert "HTTP 406" in str(err)
     assert err.status == 406
+
+
+def test_fetch_sends_descriptive_user_agent():
+    from unittest.mock import MagicMock
+
+    from research_agent.discovery import arxiv_client
+
+    proc = MagicMock()
+    proc.returncode = 0
+    proc.stdout = "<feed/>\n200"
+    with (
+        patch.object(arxiv_client, "_find_curl", return_value="/usr/bin/curl"),
+        patch.object(arxiv_client.subprocess, "run", return_value=proc) as mock_run,
+    ):
+        arxiv_client._fetch_feed_xml("http://x")
+    args = mock_run.call_args[0][0]
+    assert "-A" in args
+    ua = args[args.index("-A") + 1]
+    assert ua.startswith("ResearchAgent/")

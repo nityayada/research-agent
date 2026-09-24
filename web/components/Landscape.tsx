@@ -132,6 +132,9 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
             </li>
           ))}
         </ul>
+        <p className="mt-4 text-xs text-zinc-500 dark:text-zinc-400">
+          Thank you to arXiv for use of its open access interoperability.
+        </p>
       </Section>
     </div>
   );

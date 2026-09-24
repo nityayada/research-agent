@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import fitz
 
@@ -33,13 +34,16 @@ def _find_curl() -> str | None:
     return None
 
 
-def download_pdf(pdf_url: str, dest: Path | None = None) -> Path:
-    if dest is None:
-        dest = settings.DATA_DIR / f"{Path(pdf_url).stem}.pdf"
+def download_pdf(pdf_url: str, dest: Path) -> Path:
+    """Fetch a PDF to an explicit destination (caller owns the lifecycle).
 
-    settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
-
+    Per the arXiv ToU we never persistently store or serve PDFs: production
+    callers pass a temp-dir path so the file is deleted after text extraction.
+    Users read full papers via the official arxiv.org links in the UI.
+    """
     url = pdf_url if pdf_url.startswith("http") else f"https://arxiv.org{pdf_url}"
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
 
     curl = _find_curl()
     if curl is None:
@@ -47,7 +51,17 @@ def download_pdf(pdf_url: str, dest: Path | None = None) -> Path:
 
     try:
         proc = subprocess.run(
-            [curl, "-sSL", "--max-time", str(CURL_TIMEOUT), "-o", str(dest), url],
+            [
+                curl,
+                "-sSL",
+                "-A",
+                settings.arxiv_user_agent,
+                "--max-time",
+                str(CURL_TIMEOUT),
+                "-o",
+                str(dest),
+                url,
+            ],
             capture_output=True,
             text=True,
             timeout=CURL_TIMEOUT + 10,
@@ -222,27 +236,31 @@ def process_paper(paper: PaperMetadata) -> dict:
     if not paper.pdf_url:
         raise ValueError(f"No PDF URL for paper {paper.paper_id}")
 
-    pdf_path = download_pdf(paper.pdf_url)
+    # Transient download: the PDF lives only inside this temp dir and is
+    # deleted after extraction (arXiv ToU: no storing/serving PDFs).
+    safe_id = "".join(c if c.isalnum() or c in "._-" else "_" for c in paper.paper_id)
+    with TemporaryDirectory(prefix="rag_paper_") as tmp:
+        pdf_path = download_pdf(paper.pdf_url, dest=Path(tmp) / f"{safe_id}.pdf")
 
-    try:
-        parsed = parse_pdf(pdf_path)
-        quality = check_quality(parsed)
+        try:
+            parsed = parse_pdf(pdf_path)
+            quality = check_quality(parsed)
 
-        if not quality["passed"]:
+            if not quality["passed"]:
+                try:
+                    ocr_result = ocr_fallback(pdf_path)
+                    parsed["text"] = ocr_result["text"]
+                    parsed["ocr_used"] = True
+                except Exception:  # noqa: BLE001
+                    parsed["ocr_failed"] = True
+
+            return parsed
+        except Exception:  # noqa: BLE001
             try:
                 ocr_result = ocr_fallback(pdf_path)
-                parsed["text"] = ocr_result["text"]
-                parsed["ocr_used"] = True
-            except Exception:  # noqa: BLE001
-                parsed["ocr_failed"] = True
-
-        return parsed
-    except Exception:  # noqa: BLE001
-        try:
-            ocr_result = ocr_fallback(pdf_path)
-            return ocr_result
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"Failed to process paper {paper.paper_id}: {exc}")
+                return ocr_result
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"Failed to process paper {paper.paper_id}: {exc}")
 
 
 def extract_paper_document(parsed: dict) -> dict:

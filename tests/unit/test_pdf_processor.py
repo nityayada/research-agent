@@ -253,3 +253,78 @@ async def test_process_paper_ocr_fallback():
                     result = process_paper(paper)
     assert result is not None
     assert "OCR recovered text." in str(result)
+
+
+def test_process_paper_leaves_no_pdf_behind():
+    """arXiv ToU: PDFs must not be persistently stored (transient temp only)."""
+    import tempfile
+
+    paper = PaperMetadata(
+        paper_id="2401.12345",
+        title="Test Paper",
+        authors=["Author"],
+        abstract="Test abstract.",
+        pdf_url="https://arxiv.org/pdf/2401.12345.pdf",
+    )
+    download_dests: list[Path] = []
+
+    def fake_download(url: str, dest: Path) -> Path:
+        download_dests.append(dest)
+        dest.write_bytes(b"%PDF-1.4 fake")
+        return dest
+
+    good_parse = {
+        "metadata": {"title": "Test Paper"},
+        "text": "x" * 600,
+        "page_texts": ["Page text."],
+        "sections": [
+            {"title": "A", "content": "...", "page": 1},
+            {"title": "B", "content": "...", "page": 1},
+        ],
+        "tables": [],
+        "figures": [],
+        "captions": [],
+        "page_count": 1,
+        "ocr_used": False,
+    }
+    with (
+        patch(
+            "research_agent.extraction.pdf_processor.download_pdf",
+            side_effect=fake_download,
+        ),
+        patch(
+            "research_agent.extraction.pdf_processor.parse_pdf",
+            return_value=good_parse,
+        ),
+    ):
+        result = process_paper(paper)
+    assert result is not None
+    assert len(download_dests) == 1
+    # Destination was inside a temp dir, and it is gone after processing.
+    assert tempfile.gettempdir() in str(download_dests[0])
+    assert not download_dests[0].exists()
+
+
+def test_download_pdf_sends_user_agent(tmp_path):
+    from unittest.mock import MagicMock
+
+    dest = tmp_path / "2401.12345.pdf"
+    dest.write_bytes(b"%PDF-1.4 fake")
+    proc = MagicMock()
+    proc.returncode = 0
+    proc.stderr = ""
+
+    with (
+        patch(
+            "research_agent.extraction.pdf_processor._find_curl",
+            return_value="/usr/bin/curl",
+        ),
+        patch(
+            "research_agent.extraction.pdf_processor.subprocess.run",
+            return_value=proc,
+        ) as mock_run,
+    ):
+        download_pdf("https://arxiv.org/pdf/2401.12345.pdf", dest=dest)
+    args = mock_run.call_args[0][0]
+    assert "-A" in args
+    assert args[args.index("-A") + 1].startswith("ResearchAgent/")
