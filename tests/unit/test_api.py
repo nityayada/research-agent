@@ -1,30 +1,60 @@
-"""Unit tests for the FastAPI jobs API (run_research mocked)."""
+"""Unit tests for the FastAPI jobs API (graph streaming mocked)."""
 
+import asyncio
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from research_agent.api.app import create_app
 
 
-def _final_state() -> dict:
-    return {
-        "research_landscape": {
-            "topic": "RAG",
-            "overview": "overview",
-            "key_papers": [{"paper_id": "1"}],
-            "themes": [],
-            "timeline": [],
-            "relationships": [],
-            "reading_path": [],
-            "current_directions": [],
-            "sources": [],
-        },
-        "selected_papers": [],
-        "errors": ["parse bad-id: pdf corrupt"],
-        "run_metadata": {"raw_count": 10, "candidate_count": 8, "failed_papers": ["bad-id"]},
-    }
+class _FakeGraph:
+    """Mimics the compiled LangGraph's ``astream`` event interface."""
+
+    def __init__(self, events=None, error=None, hang=False):
+        self._events = events or []
+        self._error = error
+        self._hang = hang
+
+    async def astream(self, state):
+        if self._error is not None:
+            raise self._error
+        if self._hang:
+            await asyncio.sleep(30)
+            return
+            yield  # pragma: no cover - unreachable, keeps this an async gen
+        for node, update in self._events:
+            yield {node: update}
+
+
+def _completed_events() -> list:
+    return [
+        ("expand_queries", {"expanded_queries": ["RAG"]}),
+        (
+            "landscape",
+            {
+                "research_landscape": {
+                    "topic": "RAG",
+                    "overview": "overview",
+                    "key_papers": [{"paper_id": "1"}],
+                    "themes": [],
+                    "timeline": [],
+                    "relationships": [],
+                    "reading_path": [],
+                    "current_directions": [],
+                    "sources": [],
+                },
+                "selected_papers": [],
+                "errors": ["parse bad-id: pdf corrupt"],
+                "run_metadata": {
+                    "raw_count": 10,
+                    "candidate_count": 8,
+                    "failed_papers": ["bad-id"],
+                },
+            },
+        ),
+    ]
 
 
 def _wait_for(client: TestClient, research_id: str, timeout: float = 10.0) -> dict:
@@ -41,7 +71,10 @@ def _wait_for(client: TestClient, research_id: str, timeout: float = 10.0) -> di
 def test_submit_and_poll_to_completed():
     app = create_app()
     with (
-        patch("research_agent.api.app.run_research", AsyncMock(return_value=_final_state())),
+        patch(
+            "research_agent.api.app.build_graph",
+            return_value=_FakeGraph(events=_completed_events()),
+        ),
         TestClient(app) as client,
     ):
         resp = client.post("/research", json={"topic": "RAG"})
@@ -66,14 +99,8 @@ def test_submit_and_poll_to_completed():
 def test_landscape_before_completion_returns_409():
     app = create_app()
 
-    async def never_resolves(*args, **kwargs):
-        import asyncio
-
-        await asyncio.sleep(30)
-        return _final_state()
-
     with (
-        patch("research_agent.api.app.run_research", side_effect=never_resolves),
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(hang=True)),
         TestClient(app) as client,
     ):
         resp = client.post("/research", json={"topic": "RAG"})
@@ -98,7 +125,10 @@ def test_empty_topic_rejected():
 def test_failed_job_reports_error():
     app = create_app()
     with (
-        patch("research_agent.api.app.run_research", AsyncMock(side_effect=RuntimeError("boom"))),
+        patch(
+            "research_agent.api.app.build_graph",
+            return_value=_FakeGraph(error=RuntimeError("boom")),
+        ),
         TestClient(app) as client,
     ):
         research_id = client.post("/research", json={"topic": "RAG"}).json()["research_id"]

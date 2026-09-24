@@ -7,7 +7,22 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from research_agent.workflows.graph import run_research
+from research_agent.workflows.graph import build_graph
+from research_agent.workflows.state import initial_state
+
+# Node -> (stage label, progress) so the UI can show where a long run is.
+_NODE_PROGRESS: dict[str, tuple[str, float]] = {
+    "ensure_run_id": ("starting", 0.05),
+    "expand_queries": ("expanding queries", 0.1),
+    "discover": ("discovering papers", 0.25),
+    "rank": ("ranking papers", 0.4),
+    "parse": ("parsing PDFs", 0.6),
+    "extract": ("extracting insights", 0.75),
+    "map": ("mapping themes", 0.85),
+    "timeline": ("building timeline", 0.9),
+    "reading_path": ("building reading path", 0.95),
+    "landscape": ("finalizing", 0.99),
+}
 
 
 class TopicRequest(BaseModel):
@@ -46,10 +61,22 @@ def create_app() -> FastAPI:
     async def _run_job(research_id: str, topic: str) -> None:
         job = jobs[research_id]
         job["status"] = "running"
-        job["stage"] = "running"
-        job["progress"] = 0.5
+        job["stage"] = "starting"
+        job["progress"] = 0.05
         try:
-            final = await run_research(topic, run_id=research_id)
+            # Stream node-by-node (instead of one opaque await) so long
+            # runs report live stage/progress instead of stalling at 0.5.
+            graph = build_graph()
+            merged: dict = dict(initial_state(topic, run_id=research_id))
+            async for event in graph.astream(merged):
+                for node, update in event.items():
+                    if isinstance(update, dict):
+                        merged.update(update)
+                    if node in _NODE_PROGRESS:
+                        stage, progress = _NODE_PROGRESS[node]
+                        job["stage"] = stage
+                        job["progress"] = progress
+            final = merged
             job["result"] = final
             job["errors"] = list(final.get("errors", []))
             job["run_metadata"] = dict(final.get("run_metadata", {}))

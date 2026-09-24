@@ -13,7 +13,8 @@ from research_agent.models.schemas import PaperMetadata
 # Python urllib gets HTTP 406 from arXiv's edge on this network (TLS
 # fingerprint), while curl succeeds consistently — same lesson as
 # discovery/arxiv_client.py. Download PDFs with curl.
-CURL_TIMEOUT = 60
+# Per-PDF download cap: fail fast so one slow host can't stall the pipeline.
+CURL_TIMEOUT = 30
 
 
 def _find_curl() -> str | None:

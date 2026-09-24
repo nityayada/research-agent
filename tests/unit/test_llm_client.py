@@ -88,3 +88,17 @@ async def test_complete_json_total_failure_names_model():
         await client.complete_json(
             [{"role": "user", "content": "hi"}], {"type": "object"}, retries=1
         )
+
+
+def test_client_configures_request_timeout():
+    client = LLMClient(model="test-model", api_key="key")
+    assert LLMClient.REQUEST_TIMEOUT == 60.0
+    assert float(client.client.timeout) == 60.0
+
+
+@pytest.mark.asyncio
+async def test_complete_json_passes_timeout_per_call():
+    client = _client_with([_response('{"a": 1}')])
+    await client.complete_json([{"role": "user", "content": "hi"}], {"type": "object"})
+    _, kwargs = client.client.chat.completions.create.call_args
+    assert kwargs["timeout"] == LLMClient.REQUEST_TIMEOUT

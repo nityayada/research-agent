@@ -6,6 +6,10 @@ from research_agent.config.settings import settings
 
 
 class LLMClient:
+    # Request-level timeout so a slow/unresponsive provider fails fast
+    # instead of hanging the whole pipeline (and dropping the UI proxy).
+    REQUEST_TIMEOUT = 60.0
+
     def __init__(
         self, model: str | None = None, base_url: str | None = None, api_key: str | None = None
     ):
@@ -13,6 +17,7 @@ class LLMClient:
         self.client = AsyncOpenAI(
             api_key=api_key or settings.LLM_API_KEY or "dummy",
             base_url=base_url or settings.LLM_BASE_URL or "https://api.openai.com/v1",
+            timeout=self.REQUEST_TIMEOUT,
         )
 
     async def complete_json(
@@ -73,6 +78,7 @@ class LLMClient:
             },
             max_tokens=max_tokens,
             temperature=temperature,
+            timeout=self.REQUEST_TIMEOUT,
         )
         content = response.choices[0].message.content
         if content is None:
@@ -93,6 +99,7 @@ class LLMClient:
             response_format={"type": "json_object"},
             max_tokens=max_tokens,
             temperature=temperature,
+            timeout=self.REQUEST_TIMEOUT,
         )
         content = response.choices[0].message.content
         if content is None:
@@ -112,6 +119,7 @@ class LLMClient:
             messages=[m for m in messages],
             max_tokens=max_tokens,
             temperature=temperature,
+            timeout=self.REQUEST_TIMEOUT,
         )
         content = response.choices[0].message.content or ""
         start = content.find("{")
@@ -137,6 +145,7 @@ class LLMClient:
                     messages=[m for m in messages],
                     max_tokens=max_tokens,
                     temperature=temperature,
+                    timeout=self.REQUEST_TIMEOUT,
                 )
                 return response.choices[0].message.content or ""
             except OpenAIError as exc:

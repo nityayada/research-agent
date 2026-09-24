@@ -101,26 +101,46 @@ async def parse_node(state: ResearchWorkflowState) -> dict:
     return {"documents": documents, "errors": errors, "run_metadata": meta}
 
 
+async def _extract_one(paper: PaperMetadata, doc: dict) -> tuple[object | None, list[str]]:
+    """Extract a single paper's insights; never raises (errors are returned)."""
+    problems: list[str] = []
+    try:
+        insight = await extract_insights(
+            paper,
+            doc.get("text", ""),
+            doc.get("sections", []),
+        )
+        for problem in validate_insights(insight):
+            problems.append(f"validate {paper.paper_id}: {problem}")
+        return insight, problems
+    except Exception as exc:  # noqa: BLE001
+        return None, [f"extract {paper.paper_id}: {exc}"]
+
+
 async def extract_node(state: ResearchWorkflowState) -> dict:
     papers = {p.paper_id: p for p in state.get("selected_papers", [])}
     documents = state.get("documents", [])
-    insights: list = []
     errors = _errors(state)
-    for doc in documents:
-        paper: PaperMetadata | None = papers.get(doc.get("paper_id", ""))
-        if paper is None:
-            continue
-        try:
-            insight = await extract_insights(
-                paper,
-                doc.get("text", ""),
-                doc.get("sections", []),
-            )
-            for problem in validate_insights(insight):
-                errors.append(f"validate {paper.paper_id}: {problem}")
+    pairs = [
+        (papers[doc["paper_id"]], doc) for doc in documents if doc.get("paper_id", "") in papers
+    ]
+    # Concurrent LLM calls (bounded): 15 serial extractions previously meant
+    # one slow response stalled the whole stage; gather keeps it to ~the
+    # slowest single call. Semaphore avoids hammering the provider.
+    semaphore = asyncio.Semaphore(5)
+
+    async def _bounded(
+        paper: PaperMetadata,
+        doc: dict,
+    ) -> tuple[object | None, list[str]]:
+        async with semaphore:
+            return await _extract_one(paper, doc)
+
+    insights: list = []
+    for insight, problems in await asyncio.gather(*[_bounded(paper, doc) for paper, doc in pairs]):
+        errors.extend(problems)
+        if insight is not None:
             insights.append(insight)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"extract {paper.paper_id}: {exc}")
     return {"paper_insights": insights, "errors": errors}
 
 
