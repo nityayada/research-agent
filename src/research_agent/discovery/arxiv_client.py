@@ -1,125 +1,184 @@
+"""arXiv discovery over plain HTTP.
+
+Why not the ``arxiv`` package? Its Python-``requests`` transport gets
+HTTP 406 from arXiv's edge on this network while ``curl`` succeeds
+consistently (same URL, same headers) — the block keys on the TLS
+fingerprint, so no amount of pacing or retries through that stack can
+fix it. We therefore fetch the Atom feed with ``curl`` (ships with
+macOS/Linux) and parse it with stdlib ``xml.etree``.
+"""
+
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from typing import Any
-
-from arxiv import Client as ArxivClient
-from arxiv import Result as ArxivResult
-from arxiv import Search as ArxivSearch
-from arxiv import SortCriterion, SortOrder
+from urllib.parse import quote_plus
 
 from research_agent.config.settings import settings
 from research_agent.models.schemas import PaperMetadata
+
+API_BASE = "https://export.arxiv.org/api/query"
+CURL_TIMEOUT = 30
+
+_ATOM_NS = "http://www.w3.org/2005/Atom"
+_ARXIV_NS = "http://arxiv.org/schemas/atom"
+
+# HTTP statuses that mean "slow down", not "bad request".
+_RATE_LIMIT_STATUS = {406, 429, 503}
+# One long pause before the single retry of a rate-limited request.
+_RATE_LIMIT_BACKOFF = 60.0
+
+
+class FeedFetchError(Exception):
+    def __init__(self, url: str, status: int):
+        super().__init__(f"Page request resulted in HTTP {status} ({url})")
+        self.url = url
+        self.status = status
 
 
 def _normalize_paper_id(paper_id: str) -> str:
     return paper_id.strip().lower()
 
 
-def _normalize_title(title: str) -> str:
-    return " ".join(title.strip().lower().split())
+def _clean(text: str | None) -> str:
+    return " ".join((text or "").split())
 
 
-def _short_id(result: ArxivResult) -> str:
-    try:
-        short = result.get_short_id()
-    except Exception:  # noqa: BLE001
-        short = result.entry_id.split("/")[-1]
-    return short.split("v")[0]
+def _build_query_url(query: str, max_results: int) -> str:
+    params = (
+        f"search_query={quote_plus(query)}"
+        f"&id_list="
+        f"&sortBy=relevance&sortOrder=descending"
+        f"&start=0&max_results={max_results}"
+    )
+    return f"{API_BASE}?{params}"
 
 
-def _pdf_url(result: ArxivResult, paper_id: str) -> str | None:
-    for link in getattr(result, "links", []) or []:
-        href = getattr(link, "href", "")
-        title = (getattr(link, "title", "") or "").lower()
-        content_type = (getattr(link, "content_type", "") or "").lower()
-        if not href:
+def _find_curl() -> str | None:
+    """Locate a working curl binary.
+
+    ``shutil.which`` alone is not enough: broken third-party installs
+    (e.g. XAMPP's non-executable curl shadowing PATH) must be skipped,
+    so every candidate is probed before use.
+    """
+    seen: set[str] = set()
+    candidates = ["/usr/bin/curl", "/opt/homebrew/bin/curl", shutil.which("curl") or ""]
+    for candidate in candidates:
+        if not candidate or candidate in seen:
             continue
-        if title == "pdf" or "pdf" in content_type:
-            return href
-    if paper_id:
-        return f"https://arxiv.org/pdf/{paper_id}.pdf"
+        seen.add(candidate)
+        try:
+            proc = subprocess.run([candidate, "--version"], capture_output=True, timeout=10, check=False)
+            if proc.returncode == 0:
+                return candidate
+        except (OSError, subprocess.SubprocessError):
+            continue
     return None
 
 
-def _parse_authors(result: ArxivResult) -> list[str]:
-    authors: list[str] = []
-    for a in getattr(result, "authors", []) or []:
-        name = str(getattr(a, "name", "") or "")
-        if name:
-            authors.append(name)
-    return authors
+def _fetch_feed_xml(url: str) -> str:
+    curl = _find_curl()
+    if curl is None:
+        raise RuntimeError("curl is required for arXiv discovery but was not found on PATH")
+    try:
+        proc = subprocess.run(
+            [curl, "-sS", "--max-time", str(CURL_TIMEOUT), "-w", "\n%{http_code}", url],
+            capture_output=True,
+            text=True,
+            timeout=CURL_TIMEOUT + 10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise FeedFetchError(url, 0) from exc
+    if proc.returncode != 0:
+        raise FeedFetchError(url, 0)
+    body, _, status = proc.stdout.rpartition("\n")
+    if not status.strip().isdigit() or int(status) != 200:
+        raise FeedFetchError(url, int(status) if status.strip().isdigit() else 0)
+    return body
 
 
-def _extract_categories(result: ArxivResult) -> list[str]:
-    cats: list[str] = []
-    primary = getattr(result, "primary_category", None)
-    if primary:
-        cats.append(str(primary))
-    for c in getattr(result, "categories", []) or []:
-        name = getattr(c, "name", None) or str(c)
-        if name and name not in cats:
-            cats.append(name)
-    return cats
+def _entry_text(entry: ET.Element, tag: str, ns: str = _ATOM_NS) -> str:
+    el = entry.find(f"{{{ns}}}{tag}")
+    return _clean(el.text) if el is not None and el.text else ""
 
 
-def _result_to_paper(result: ArxivResult, fetched_at: datetime | None = None) -> PaperMetadata:
-    paper_id = _normalize_paper_id(_short_id(result))
-    title = result.title or ""
-    published = None
-    published_dt = getattr(result, "published", None)
-    if published_dt is not None:
-        try:
-            published = published_dt.strftime("%Y-%m-%d")
-        except Exception:  # noqa: BLE001
-            published = None
-    updated = None
-    updated_dt = getattr(result, "updated", None)
-    if updated_dt is not None:
-        try:
-            updated = updated_dt.strftime("%Y-%m-%d")
-        except Exception:  # noqa: BLE001
-            updated = None
-    abstract = result.summary or ""
-    categories = _extract_categories(result)
+def _parse_feed(xml_text: str) -> list[dict]:
+    root = ET.fromstring(xml_text)
+    entries: list[dict] = []
+    for entry in root.findall(f"{{{_ATOM_NS}}}entry"):
+        authors = [
+            _clean(a.findtext(f"{{{_ATOM_NS}}}name", ""))
+            for a in entry.findall(f"{{{_ATOM_NS}}}author")
+        ]
+        categories = [
+            c.get("term", "") for c in entry.findall(f"{{{_ATOM_NS}}}category") if c.get("term")
+        ]
+        primary_el = entry.find(f"{{{_ARXIV_NS}}}primary_category")
+        primary = primary_el.get("term", "") if primary_el is not None else ""
+        pdf_url: str | None = None
+        for link in entry.findall(f"{{{_ATOM_NS}}}link"):
+            href = link.get("href", "")
+            if not href:
+                continue
+            if link.get("title") == "pdf" or "pdf" in (link.get("type", "") or ""):
+                pdf_url = href
+                break
+        entry_id = _entry_text(entry, "id")
+        short = entry_id.split("/abs/")[-1].split("v")[0]
+        entries.append(
+            {
+                "paper_id": _normalize_paper_id(short),
+                "title": _entry_text(entry, "title"),
+                "authors": [a for a in authors if a],
+                "abstract": _entry_text(entry, "summary"),
+                "published_date": _entry_text(entry, "published")[:10] or None,
+                "updated_date": _entry_text(entry, "updated")[:10] or None,
+                "categories": ([primary] if primary else [])
+                + [c for c in categories if c != primary],
+                "arxiv_url": f"https://arxiv.org/abs/{short.split('v')[0]}",
+                "pdf_url": pdf_url or f"https://arxiv.org/pdf/{short.split('v')[0]}.pdf",
+            }
+        )
+    return entries
 
+
+def _entry_to_paper(entry: dict, fetched_at: datetime | None = None) -> PaperMetadata:
     return PaperMetadata(
-        paper_id=paper_id,
-        title=title,
-        authors=_parse_authors(result),
-        abstract=abstract,
-        published_date=published,
-        updated_date=updated,
-        categories=categories,
-        arxiv_url=f"https://arxiv.org/abs/{paper_id}",
-        pdf_url=_pdf_url(result, paper_id),
+        paper_id=entry["paper_id"],
+        title=entry["title"],
+        authors=entry["authors"],
+        abstract=entry["abstract"],
+        published_date=entry["published_date"],
+        updated_date=entry["updated_date"],
+        categories=entry["categories"],
+        arxiv_url=entry["arxiv_url"],
+        pdf_url=entry["pdf_url"],
         fetched_at=fetched_at or datetime.now(UTC),
     )
 
 
-def _fetch_sync(query: str, max_results: int) -> list[ArxivResult]:
-    client = ArxivClient(
-        page_size=min(max_results, 100),
-        delay_seconds=settings.ARXIV_DELAY,
-        num_retries=3,
-    )
-    search = ArxivSearch(
-        query=query,
-        max_results=max_results,
-        sort_by=SortCriterion.Relevance,
-        sort_order=SortOrder.Descending,
-    )
-    return list(client.results(search))
+async def _fetch_query(query: str, max_results: int) -> list[PaperMetadata]:
+    url = _build_query_url(query, max_results)
+    xml_text = await asyncio.to_thread(_fetch_feed_xml, url)
+    fetched_at = datetime.now(UTC)
+    return [_entry_to_paper(e, fetched_at) for e in _parse_feed(xml_text)]
 
 
 async def search_arxiv(query: str, max_results: int = 25) -> list[PaperMetadata]:
     delay = settings.ARXIV_DELAY
     for attempt in range(3):
         try:
-            results = await asyncio.to_thread(_fetch_sync, query, max_results)
-            fetched_at = datetime.now(UTC)
-            return [_result_to_paper(r, fetched_at) for r in results]
+            return await _fetch_query(query, max_results)
+        except FeedFetchError as exc:
+            if exc.status in _RATE_LIMIT_STATUS and attempt == 0:
+                await asyncio.sleep(_RATE_LIMIT_BACKOFF)
+                continue
+            raise
         except Exception:
             if attempt < 2:
                 await asyncio.sleep(delay * (attempt + 1))
@@ -132,7 +191,10 @@ async def search_many(queries: list[str], max_results_per_query: int = 25) -> di
     all_papers: list[PaperMetadata] = []
     per_query: dict[str, list[PaperMetadata]] = {}
     errors: list[str] = []
-    for query in queries:
+    for i, query in enumerate(queries):
+        # Polite pacing between queries (arXiv asks for ~1 request per 3s).
+        if i > 0:
+            await asyncio.sleep(settings.ARXIV_DELAY)
         try:
             papers = await search_arxiv(query, max_results_per_query)
             per_query[query] = papers
