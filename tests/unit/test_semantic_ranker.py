@@ -38,3 +38,19 @@ def test_embedder_rank_empty():
     embedder = EmbeddingRanker()
     result = embedder.rank([], topic="RAG")
     assert result == []
+
+
+def test_encode_returns_numpy_not_device_tensors():
+    """Regression: encode must return numpy arrays (MPS tensors crash np.array)."""
+    mock_model = MagicMock()
+    mock_model.encode = MagicMock(return_value=[[1.0, 0.0], [0.5, 0.5]])
+
+    with patch(
+        "research_agent.ranking.semantic_ranker.SentenceTransformer", return_value=mock_model
+    ):
+        embedder = EmbeddingRanker()
+        result = embedder.encode(["a", "b"])
+
+    assert result == [[1.0, 0.0], [0.5, 0.5]]
+    _, kwargs = mock_model.encode.call_args
+    assert kwargs.get("convert_to_numpy") is True

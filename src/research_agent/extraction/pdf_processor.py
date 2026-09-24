@@ -1,13 +1,36 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
-from urllib.error import URLError
-from urllib.request import urlretrieve
 
 import fitz
 
 from research_agent.config.settings import settings
 from research_agent.models.schemas import PaperMetadata
+
+# Python urllib gets HTTP 406 from arXiv's edge on this network (TLS
+# fingerprint), while curl succeeds consistently — same lesson as
+# discovery/arxiv_client.py. Download PDFs with curl.
+CURL_TIMEOUT = 60
+
+
+def _find_curl() -> str | None:
+    seen: set[str] = set()
+    candidates = ["/usr/bin/curl", "/opt/homebrew/bin/curl", shutil.which("curl") or ""]
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            proc = subprocess.run(
+                [candidate, "--version"], capture_output=True, timeout=10, check=False
+            )
+            if proc.returncode == 0:
+                return candidate
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
 
 
 def download_pdf(pdf_url: str, dest: Path | None = None) -> Path:
@@ -18,10 +41,24 @@ def download_pdf(pdf_url: str, dest: Path | None = None) -> Path:
 
     url = pdf_url if pdf_url.startswith("http") else f"https://arxiv.org{pdf_url}"
 
+    curl = _find_curl()
+    if curl is None:
+        raise RuntimeError("curl is required for PDF download but was not found on PATH")
+
     try:
-        urlretrieve(url, str(dest))
-    except URLError as exc:
-        raise RuntimeError(f"Failed to download PDF from {pdf_url}: {exc}")
+        proc = subprocess.run(
+            [curl, "-sSL", "--max-time", str(CURL_TIMEOUT), "-o", str(dest), url],
+            capture_output=True,
+            text=True,
+            timeout=CURL_TIMEOUT + 10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Failed to download PDF from {pdf_url}: timed out") from exc
+
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        detail = proc.stderr.strip()[:200] if proc.stderr else f"exit {proc.returncode}"
+        raise RuntimeError(f"Failed to download PDF from {pdf_url}: {detail}")
 
     return dest
 

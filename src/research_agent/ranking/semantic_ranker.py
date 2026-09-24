@@ -13,7 +13,7 @@ class EmbeddingRanker:
         self.model = SentenceTransformer(self.model_name)
 
     def encode(self, texts: list[str]) -> list[list[float]]:
-        embeddings = self.model.encode(texts, convert_to_numpy=False, normalize_embeddings=False)
+        embeddings = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=False)
         return [list(e) if hasattr(e, "__iter__") else e for e in embeddings]
 
     def rank(

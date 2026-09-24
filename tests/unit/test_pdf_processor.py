@@ -95,7 +95,9 @@ def test_parse_pdf_invalid_path():
         parse_pdf("/nonexistent/path/to/file.pdf")
 
 
-def test_download_pdf():
+def test_download_pdf_uses_curl(tmp_path):
+    from unittest.mock import MagicMock
+
     paper = PaperMetadata(
         paper_id="1",
         title="Test Paper",
@@ -103,17 +105,78 @@ def test_download_pdf():
         abstract="Test abstract.",
         pdf_url="https://arxiv.org/pdf/2401.12345.pdf",
     )
+    dest = tmp_path / "2401.12345.pdf"
+    dest.write_bytes(b"%PDF-1.4 fake")
+
+    proc = MagicMock()
+    proc.returncode = 0
+    proc.stderr = ""
+
     with (
         patch(
-            "research_agent.extraction.pdf_processor.urlretrieve",
-        ) as mock_url,
+            "research_agent.extraction.pdf_processor._find_curl",
+            return_value="/usr/bin/curl",
+        ),
         patch(
-            "research_agent.extraction.pdf_processor.settings",
-        ) as mock_settings,
+            "research_agent.extraction.pdf_processor.subprocess.run",
+            return_value=proc,
+        ) as mock_run,
     ):
-        mock_settings.DATA_DIR = Path("/tmp")
-        download_pdf(paper.pdf_url)
-        mock_url.assert_called_once()
+        result = download_pdf(paper.pdf_url, dest=dest)
+    assert result == dest
+    args = mock_run.call_args[0][0]
+    assert args[0] == "/usr/bin/curl"
+    assert "https://arxiv.org/pdf/2401.12345.pdf" in args
+
+
+def test_download_pdf_curl_failure_raises(tmp_path):
+    from unittest.mock import MagicMock
+
+    dest = tmp_path / "2401.12345.pdf"
+    proc = MagicMock()
+    proc.returncode = 22
+    proc.stderr = "HTTP error"
+
+    with (
+        patch(
+            "research_agent.extraction.pdf_processor._find_curl",
+            return_value="/usr/bin/curl",
+        ),
+        patch(
+            "research_agent.extraction.pdf_processor.subprocess.run",
+            return_value=proc,
+        ),
+        pytest.raises(RuntimeError, match="Failed to download PDF"),
+    ):
+        download_pdf("https://arxiv.org/pdf/2401.12345.pdf", dest=dest)
+
+
+def test_download_pdf_missing_curl_raises(tmp_path):
+    with (
+        patch(
+            "research_agent.extraction.pdf_processor._find_curl",
+            return_value=None,
+        ),
+        pytest.raises(RuntimeError, match="curl is required"),
+    ):
+        download_pdf("https://arxiv.org/pdf/2401.12345.pdf", dest=tmp_path / "x.pdf")
+
+
+def test_download_pdf_timeout_raises(tmp_path):
+    import subprocess
+
+    with (
+        patch(
+            "research_agent.extraction.pdf_processor._find_curl",
+            return_value="/usr/bin/curl",
+        ),
+        patch(
+            "research_agent.extraction.pdf_processor.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="curl", timeout=70),
+        ),
+        pytest.raises(RuntimeError, match="timed out"),
+    ):
+        download_pdf("https://arxiv.org/pdf/2401.12345.pdf", dest=tmp_path / "x.pdf")
 
 
 @pytest.mark.asyncio
