@@ -52,6 +52,6 @@ class EmbeddingRanker:
 
         top = scored[:top_k]
         for paper, score in top:
-            paper.semantic_score = score
+            paper.semantic_score = float(score)
 
         return [p for p, _ in top]

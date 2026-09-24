@@ -17,7 +17,7 @@ def combine_scores(
     for paper in papers:
         bm25 = paper.bm25_score if paper.bm25_score is not None else 0.0
         semantic = paper.semantic_score if paper.semantic_score is not None else 0.0
-        paper.combined_score = bm25 * bm25_weight + semantic * semantic_weight
+        paper.combined_score = float(bm25 * bm25_weight + semantic * semantic_weight)
 
     papers.sort(
         key=lambda p: p.combined_score if p.combined_score is not None else 0.0, reverse=True
@@ -101,7 +101,7 @@ async def rank_papers(
     scored = await bm25_rank(papers, topic)
 
     embedder = EmbeddingRanker()
-    scored = await embedder.rank(scored, topic)
+    scored = embedder.rank(scored, topic)
 
     scored = combine_scores(scored)
 

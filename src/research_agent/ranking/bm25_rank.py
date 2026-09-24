@@ -36,7 +36,7 @@ async def bm25_rank(
     scored: list[tuple[PaperMetadata, float]] = []
     for i, paper in enumerate(papers):
         score = bm25.get_scores(query_tokens)[i]
-        paper.bm25_score = score
+        paper.bm25_score = float(score)
         scored.append((paper, score))
 
     scored.sort(key=lambda x: x[1], reverse=True)
