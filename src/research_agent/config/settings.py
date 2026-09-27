@@ -27,6 +27,20 @@ class Settings(BaseSettings):
     # "low" keeps output-token burn (and quota pressure) minimal; reasoning
     # content is not needed for extraction/classification calls.
     LLM_REASONING_EFFORT: str = "low"
+    # Fallback models on the SAME provider, tried in order when the primary
+    # fails at the model level (retired, overloaded, unsupported params).
+    # Same-account quota exhaustion is NOT fixed by this list — all models on
+    # one account share one quota pool (see the secondary provider below).
+    LLM_FALLBACK_MODELS: str = "openai/gpt-oss-20b,qwen/qwen3.8-27b"
+    # Optional second provider with its own quota (e.g. OpenRouter). Blank =
+    # single-provider mode; the router skips unconfigured providers.
+    LLM_SECONDARY_PROVIDER: str = ""
+    LLM_SECONDARY_BASE_URL: str = ""
+    LLM_SECONDARY_API_KEY: str | None = None
+    LLM_SECONDARY_MODELS: str = ""
+    # Optional per-section deep pass for the top-N ranked papers (extra LLM
+    # calls per section; 0 = off). Needs the new evidence prompt to matter.
+    LLM_DEEP_PASS_TOP_N: int = 0
     # Input budget (characters) for a single analysis LLM call. The old code
     # truncated every paper to 3000 chars — 7.6% of a typical paper — which
     # made results/limitations/architecture structurally unreachable. The

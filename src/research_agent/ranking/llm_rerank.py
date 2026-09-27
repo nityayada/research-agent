@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 
 from research_agent.config.settings import settings
-from research_agent.llm.client import LLMClient
+from research_agent.llm.router import get_router
 from research_agent.models.schemas import PaperMetadata, PaperRole
 
 _log = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ async def llm_rerank(
     if top_k is None:
         top_k = settings.TOP_K_CANDIDATES
 
-    client = LLMClient()
+    client = get_router()
 
     papers_json = [
         {
@@ -57,7 +57,7 @@ async def llm_rerank(
     ]
 
     try:
-        result = await client.complete_json(
+        result, _prov = await client.complete_json(
             messages=[
                 {
                     "role": "system",
@@ -96,7 +96,7 @@ async def llm_rerank(
             },
             max_tokens=4096,
             temperature=0.2,
-            retries=3,
+            stage="rerank",
         )
 
         items: list = []

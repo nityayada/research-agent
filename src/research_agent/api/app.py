@@ -17,6 +17,8 @@ from research_agent.llm.client import (
     last_llm_error,
     reset_llm_availability,
 )
+from research_agent.llm.router import reset_router
+from research_agent.workflows import nodes as workflow_nodes
 from research_agent.workflows.graph import build_graph
 from research_agent.workflows.state import initial_state
 
@@ -140,6 +142,7 @@ def create_app() -> FastAPI:
             # A fresh run must not inherit a previous run's quota exhaustion
             # (the circuit breaker is process-wide so it has to be reset).
             reset_llm_availability()
+            reset_router()
             # Stream node-by-node (instead of one opaque await) so long
             # runs report live stage/progress instead of stalling at 0.5.
             graph = build_graph()
@@ -288,6 +291,130 @@ def create_app() -> FastAPI:
         insights = job["result"].get("paper_insights", [])
         papers_by_id = {p.paper_id: p for p in job["result"].get("selected_papers", [])}
         return {"insights": [_dump_insight(i, papers_by_id.get(i.paper_id)) for i in insights]}
+
+    def _retry_set(result: dict) -> tuple[list, list]:
+        """Papers whose analysis can be retried from stored documents vs
+        papers with no stored document (parse failed: retry needs a
+        re-download, which this endpoint does not do)."""
+        insights = {i.paper_id: i for i in result.get("paper_insights", [])}
+        docs = {d.get("paper_id", ""): d for d in result.get("documents", [])}
+        retryable: list = []
+        needs_parse: list = []
+        for paper in result.get("selected_papers", []):
+            insight = insights.get(paper.paper_id)
+            if insight is not None and workflow_nodes._complete_fulltext(insight):
+                continue
+            if paper.paper_id in docs:
+                retryable.append(paper)
+            else:
+                needs_parse.append(paper.paper_id)
+        return retryable, needs_parse
+
+    async def _rerun_analysis_stages(research_id: str) -> None:
+        """Background analysis-only retry: stored documents -> extract ->
+        select -> map -> timeline -> reading path -> landscape. Never
+        re-downloads: papers without a stored document are reported, not
+        retried."""
+        job = jobs[research_id]
+        try:
+            reset_llm_availability()
+            reset_router()
+            merged: dict = dict(job["result"])
+            retryable, needs_parse = _retry_set(merged)
+            docs = {d.get("paper_id", ""): d for d in merged.get("documents", [])}
+            sub = {
+                **merged,
+                "selected_papers": retryable,
+                "documents": [docs[p.paper_id] for p in retryable],
+                "errors": [],
+                "run_metadata": dict(merged.get("run_metadata", {})),
+            }
+            if retryable:
+                update = await workflow_nodes.extract_node(sub)
+                fresh = {i.paper_id: i for i in update.get("paper_insights", [])}
+                kept = {
+                    i.paper_id: i
+                    for i in merged.get("paper_insights", [])
+                    if i.paper_id not in fresh
+                }
+                kept.update(fresh)
+                merged["paper_insights"] = [
+                    kept[p.paper_id]
+                    for p in merged.get("selected_papers", [])
+                    if p.paper_id in kept
+                ]
+                merged["errors"] = [
+                    *merged.get("errors", []),
+                    *update.get("errors", []),
+                ]
+                merged["run_metadata"] = update.get("run_metadata", merged["run_metadata"])
+            if needs_parse:
+                merged["errors"] = [
+                    *merged.get("errors", []),
+                    (
+                        f"retry: {len(needs_parse)} paper(s) have no stored document "
+                        f"({', '.join(needs_parse[:8])}); re-run the topic to re-parse them"
+                    ),
+                ]
+            for step in (
+                workflow_nodes.select_node,
+                workflow_nodes.map_node,
+                workflow_nodes.timeline_node,
+                workflow_nodes.reading_path_node,
+                workflow_nodes.landscape_node,
+            ):
+                update = await step(merged)
+                if isinstance(update, dict):
+                    merged.update(update)
+            with jobs_lock:
+                meta = dict(merged.get("run_metadata", {}))
+                meta["llm_degraded"] = is_llm_degraded()
+                meta["llm_error"] = last_llm_error()
+                job["result"] = merged
+                job["errors"] = list(merged.get("errors", []))
+                job["run_metadata"] = meta
+                job["status"] = "completed"
+                job["stage"] = "completed"
+                job["progress"] = 1.0
+        except Exception as exc:  # noqa: BLE001
+            with jobs_lock:
+                job["status"] = "failed"
+                job["stage"] = "failed"
+                job["error"] = str(exc)
+
+    def _retry_job_thread(research_id: str) -> None:
+        asyncio.run(_rerun_analysis_stages(research_id))
+
+    @app.post("/research/{research_id}/retry-analysis", status_code=202)
+    async def retry_analysis(research_id: str) -> dict:
+        """Re-analyze failed papers from STORED extracted text (no PDF
+        re-download). Runs in the background; poll GET /research/{id}."""
+        job = _get_job(research_id)
+        if job["status"] != "completed" or not job["result"]:
+            raise HTTPException(
+                status_code=409, detail=f"job not completed (status={job['status']})"
+            )
+        retryable, needs_parse = _retry_set(job["result"])
+        if not retryable:
+            return {
+                "research_id": research_id,
+                "status": job["status"],
+                "retried": [],
+                "needs_parse": needs_parse,
+                "detail": "nothing to retry: all papers already have complete analyses",
+            }
+        with jobs_lock:
+            job["status"] = "running"
+            job["stage"] = "retrying analysis"
+            job["progress"] = 0.5
+            job["error"] = None
+        executor.submit(_retry_job_thread, research_id)
+        return {
+            "research_id": research_id,
+            "status": "running",
+            "retried": [p.paper_id for p in retryable],
+            "needs_parse": needs_parse,
+        }
 
     return app
 

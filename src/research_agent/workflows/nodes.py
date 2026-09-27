@@ -11,18 +11,29 @@ from research_agent.discovery.dedup import deduplicate
 from research_agent.discovery.query_expansion import expand_queries
 from research_agent.extraction.chunker import chunk_document
 from research_agent.extraction.paper_extractor import (
+    ExtractionInvalidError,
     build_analysis_digest,
+    build_failed_insight,
     extract_insights,
+    select_deep_pass_sections,
     validate_insights,
 )
 from research_agent.extraction.pdf_processor import process_paper
-from research_agent.llm.client import is_llm_degraded, last_llm_error
+from research_agent.llm.client import is_llm_degraded
+from research_agent.llm.router import LLMAllModelsFailed
 from research_agent.mapping.landscape import generate_landscape
 from research_agent.mapping.reading_path import generate_reading_path
 from research_agent.mapping.theme_relationship import detect_relationships, detect_themes
 from research_agent.mapping.timeline import build_timeline
-from research_agent.models.schemas import PaperInsight, PaperMetadata, PaperRole
+from research_agent.models.schemas import (
+    FailureCategory,
+    PaperAnalysisStatus,
+    PaperInsight,
+    PaperMetadata,
+    RunStatus,
+)
 from research_agent.ranking.pipeline import rank_papers, select_final_papers
+from research_agent.storage import db as store
 from research_agent.workflows.state import ResearchWorkflowState
 
 _log = logging.getLogger(__name__)
@@ -241,6 +252,7 @@ async def parse_node(state: ResearchWorkflowState) -> dict:
                 "digest_coverage": digest["coverage"],
                 "page_count": parsed.get("page_count", 0),
                 "ocr_used": parsed.get("ocr_used", False),
+                "cached_extraction": parsed.get("cached", False),
                 "pdf_sha256": parsed.get("pdf_sha256"),
                 "extractor_version": parsed.get("extractor_version"),
                 "extracted_at": parsed.get("extracted_at"),
@@ -262,41 +274,125 @@ async def parse_node(state: ResearchWorkflowState) -> dict:
     return {"documents": documents, "errors": errors, "run_metadata": meta}
 
 
-async def _extract_one(paper: PaperMetadata, doc: dict) -> tuple[object | None, list[str]]:
+# Failure categories ordered by how definitively they explain an analysis
+# failure (a run that hit both quota and a transient error reports quota).
+_CATEGORY_PRIORITY = (
+    FailureCategory.QUOTA_EXHAUSTED,
+    FailureCategory.RETIRED_MODEL,
+    FailureCategory.AUTH_OR_CONFIG,
+    FailureCategory.CONTEXT_LENGTH,
+    FailureCategory.RATE_LIMITED,
+    FailureCategory.TIMEOUT,
+    FailureCategory.PROVIDER_UNAVAILABLE,
+    FailureCategory.MALFORMED_JSON,
+    FailureCategory.INVALID_RESPONSE,
+    FailureCategory.UNKNOWN,
+)
+
+
+def _worst_attempt_category(attempts: list[dict]) -> str:
+    seen = {a.get("category") for a in attempts or []}
+    for category in _CATEGORY_PRIORITY:
+        if category.value in seen:
+            return category.value
+    return FailureCategory.UNKNOWN.value
+
+
+def _persist_analysis(insight: PaperInsight, attempts: int = 1) -> None:
+    """Store the (complete or failed) analysis + one observability row. Never
+    fatal: the in-memory result always survives a store failure."""
+    try:
+        complete = insight.status == PaperAnalysisStatus.ANALYSIS_COMPLETE
+        with store.session_scope() as session:
+            store.save_analysis(session, insight)
+            store.log_llm_call(
+                session,
+                stage="extract",
+                status="success" if complete else "failed",
+                paper_id=insight.paper_id,
+                provider=insight.provider,
+                model=insight.model,
+                failure_category=None if complete else insight.analysis_fail_category,
+                attempts=attempts,
+            )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("analysis persistence skipped for %s: %s", insight.paper_id, exc)
+
+
+async def _extract_one(
+    paper: PaperMetadata, doc: dict, deep_pass: bool = False
+) -> tuple[object | None, list[str]]:
     """Extract a single paper's insights; never raises (errors are returned).
 
-    Metadata-only insights (LLM extraction unavailable, e.g. quota exhausted)
-    are expected to have empty fields by design, so they skip the per-field
-    validation noise and surface one concise warning instead. Genuine
-    extractions still get their per-field validation warnings."""
+    Success returns a validated, provenance-stamped insight. Any failure
+    returns a failed-status record with a labelled abstract fallback (never a
+    fake "complete" insight) plus the reason, and persists both outcomes.
+    """
     problems: list[str] = []
+    paper_id = paper.paper_id
+    cached_extraction = bool(doc.get("cached_extraction", False))
+    text = doc.get("digest") or doc.get("text", "")
+    scope = "full_text" if text.strip() else "abstract_only"
+    source = text if scope == "full_text" else (paper.abstract or "")
+    sections = doc.get("sections", []) or []
+    section_texts = {
+        s.get("title", ""): s.get("content", "")
+        for s in sections
+        if isinstance(s, dict) and s.get("content")
+    }
+    deep_sections = select_deep_pass_sections(sections) if deep_pass else []
+
+    def _fail(error: str, category: str, attempts: int = 1) -> tuple[object, list[str]]:
+        failed = build_failed_insight(paper, error, category)
+        _persist_analysis(failed, attempts=attempts)
+        _log.info(
+            "%s | extraction=%s | analysis=failed | reason=%s | cached_extraction=%s",
+            paper_id,
+            "success" if text.strip() else "no_text",
+            category,
+            cached_extraction,
+        )
+        return failed, [
+            (
+                f"extract {paper_id}: full-text analysis unavailable "
+                f"({category}: {error[:160]}); abstract fallback stored"
+            )
+        ]
+
+    if not source.strip():
+        return _fail("no extractable text or abstract", FailureCategory.INVALID_RESPONSE.value)
     try:
         # Prefer the budgeted section-aware digest (whole-paper coverage with
         # page/section/chunk headers); fall back to raw text for documents
         # produced before digests existed (e.g. older unit fixtures).
         insight = await extract_insights(
             paper,
-            doc.get("digest") or doc.get("text", ""),
-            doc.get("sections", []),
+            source,
+            sections,
+            scope=scope,
+            section_texts=section_texts or None,
+            deep_pass_sections=deep_sections or None,
         )
+    except LLMAllModelsFailed as exc:
+        category = _worst_attempt_category(exc.attempts)
+        detail = (exc.attempts[0].get("error", "") if exc.attempts else "") or str(exc)
+        return _fail(f"{category}: {detail}"[:300], category, attempts=max(len(exc.attempts), 1))
+    except ExtractionInvalidError as exc:
+        return _fail(str(exc)[:300], FailureCategory.MALFORMED_JSON.value)
     except Exception as exc:  # noqa: BLE001
-        return None, [f"extract {paper.paper_id}: {exc}"]
-    if getattr(insight, "is_metadata_only", False):
-        # Report the actual LLM failure (retired model, bad key, quota...)
-        # instead of the old generic "extraction failed" guess.
-        detail = last_llm_error()
-        if detail:
-            note = detail if len(detail) <= 240 else detail[:237] + "..."
-        elif is_llm_degraded():
-            note = "LLM quota exhausted"
-        else:
-            note = "extraction failed"
-        problems.append(
-            f"extract {paper.paper_id}: {note}; metadata summary used (no full-text analysis)"
-        )
-        return insight, problems
+        return _fail(f"{type(exc).__name__}: {exc}"[:300], FailureCategory.UNKNOWN.value)
     for problem in validate_insights(insight):
-        problems.append(f"validate {paper.paper_id}: {problem}")
+        problems.append(f"validate {paper_id}: {problem}")
+    _persist_analysis(insight)
+    _log.info(
+        "%s | extraction=%s | analysis=%s | model=%s/%s | cached_extraction=%s",
+        paper_id,
+        "success",
+        insight.status.value if isinstance(insight.status, PaperAnalysisStatus) else insight.status,
+        insight.provider,
+        insight.model,
+        cached_extraction,
+    )
     return insight, problems
 
 
@@ -311,68 +407,75 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
     # one slow response stalled the whole stage. Low concurrency keeps output
     # tokens per minute under provider tier limits (e.g. Groq on_demand OTPM).
     semaphore = asyncio.Semaphore(3)
+    # Optional deep pass for the top-ranked papers (config-gated, default off).
+    deep_ids: set[str] = set()
+    top_n = settings.LLM_DEEP_PASS_TOP_N or 0
+    if top_n > 0:
+        ranked = sorted(papers.values(), key=lambda p: p.combined_score or 0.0, reverse=True)
+        deep_ids = {p.paper_id for p in ranked[:top_n] if (p.combined_score or 0.0) > 0}
 
     async def _bounded(
         paper: PaperMetadata,
         doc: dict,
     ) -> tuple[object | None, list[str]]:
         async with semaphore:
-            return await _extract_one(paper, doc)
+            return await _extract_one(paper, doc, deep_pass=paper.paper_id in deep_ids)
 
     insights: list = []
+    failed_ids: list[str] = []
     for insight, problems in await asyncio.gather(*[_bounded(paper, doc) for paper, doc in pairs]):
         errors.extend(problems)
         if insight is not None:
             insights.append(insight)
-    # Explain *why* the page is metadata-only exactly once, instead of 5
-    # "missing required field" warnings per degraded paper.
-    if is_llm_degraded() and insights:
+            status = getattr(insight, "status", None)
+            status_value = status.value if isinstance(status, PaperAnalysisStatus) else status
+            if status_value != PaperAnalysisStatus.ANALYSIS_COMPLETE.value:
+                failed_ids.append(insight.paper_id)
+    meta = dict(state.get("run_metadata", {}))
+    if failed_ids:
+        # failed_papers means "no usable analysis", not just "parse crashed" —
+        # a paper that parsed fine but failed LLM analysis belongs here too.
+        prior = list(meta.get("failed_papers", []))
+        meta["failed_papers"] = sorted(set(prior) | set(failed_ids))
+        errors.append(
+            f"extract: {len(failed_ids)}/{len(pairs)} paper(s) lack full-text analysis "
+            f"({', '.join(sorted(failed_ids)[:8])}); retry analysis without "
+            "re-downloading once the cause is fixed"
+        )
+    elif is_llm_degraded() and insights:
         errors.append(
             "llm-degraded: LLM quota was exhausted during extraction; papers have "
             "metadata-only summaries. Retry after the quota resets for full "
             "text analysis."
         )
-    return {"paper_insights": insights, "errors": errors}
+    return {"paper_insights": insights, "errors": errors, "run_metadata": meta}
 
 
 def _usable_insight(insight: object) -> bool:
-    """True when extraction filled the fields the whole `paper_insights` pass
-    treats as required (problem, research_question, key_idea, method,
-    architecture). Rate-limited/truncated extractions stay detectable so a
-    guaranteed canonical slot can upgrade them to a richer metadata summary."""
+    """True only for genuinely complete full-text analyses.
+
+    Failed/abstract-only records are honest placeholders, never occupants of
+    a final slot when a complete insight is available.
+    """
+    status = getattr(insight, "status", None)
+    status_value = status.value if isinstance(status, PaperAnalysisStatus) else status
+    if status_value != PaperAnalysisStatus.ANALYSIS_COMPLETE.value:
+        return False
+    if getattr(insight, "source_scope", "full_text") != "full_text":
+        return False
     required = ("problem", "research_question", "key_idea", "method", "architecture")
     return all(bool(getattr(insight, field, "")) for field in required)
 
 
-def _placeholder_insight(paper: PaperMetadata) -> PaperInsight:
-    """Metadata-derived PaperInsight so a canonical paper whose PDF failed to
-    parse/extract still surfaces in the landscape and UI (never silently
-    dropped). Fills the fields the UI renders while staying honest about the
-    paper being included by guarantee rather than full analysis."""
-    abstract = paper.abstract or ""
-    summary = " ".join(abstract.split())[:240]
-    return PaperInsight(
-        paper_id=paper.paper_id,
-        title=paper.title,
-        year=_extract_year_from(paper.published_date),
-        problem=summary or paper.title,
-        key_idea=(
-            "Milestone/founding paper for this topic, guaranteed a slot by the "
-            "citation-aware pipeline."
-        ),
-        related_concepts=["milestone", "foundational"],
-        paper_role=PaperRole.FOUNDATIONAL,
-        is_metadata_only=True,
+def _failed_canonical_insight(paper: PaperMetadata, reason: str) -> PaperInsight:
+    """Canonical papers are guaranteed visibility, but the guarantee no longer
+    invents content: the slot holds a failed-status record with a labelled
+    abstract fallback and the reason it is not a full analysis."""
+    return build_failed_insight(
+        paper,
+        f"canonical guarantee ({reason}); included as an abstract-only placeholder",
+        FailureCategory.UNKNOWN.value,
     )
-
-
-def _extract_year_from(published_date: str | None) -> int | None:
-    if not published_date or len(published_date) < 4:
-        return None
-    try:
-        return int(published_date[:4])
-    except ValueError:
-        return None
 
 
 def _final_key(paper: PaperMetadata) -> tuple:
@@ -412,7 +515,7 @@ async def select_node(state: ResearchWorkflowState) -> dict:
                     f"select: canonical paper {paper.paper_id} has no usable insight "
                     f"({reason}); included a metadata summary so it stays visible."
                 )
-                insight = _placeholder_insight(paper)
+                insight = _failed_canonical_insight(paper, reason)
             if paper.paper_id not in selected_ids:
                 selected.append(paper)
                 selected_insights.append(insight)
@@ -504,18 +607,93 @@ async def reading_path_node(state: ResearchWorkflowState) -> dict:
         return {"errors": [*_errors(state), f"reading_path: {exc}"]}
 
 
+def _status_value(insight: object) -> str:
+    status = getattr(insight, "status", None)
+    value = status.value if isinstance(status, PaperAnalysisStatus) else status
+    return value or ""
+
+
+def _complete_fulltext(insight: object) -> bool:
+    return (
+        _status_value(insight) == PaperAnalysisStatus.ANALYSIS_COMPLETE.value
+        and getattr(insight, "source_scope", "full_text") == "full_text"
+    )
+
+
 async def landscape_node(state: ResearchWorkflowState) -> dict:
+    """Finalize the landscape AND report honest run truth.
+
+    The graph-level ``status`` stays "completed" (the pipeline ran to the
+    end — the API contract depends on it), but ``overall`` + ``pipeline_status``
+    say what actually succeeded: COMPLETE only when every selected paper has
+    a validated full-text analysis and mapping stages succeeded.
+    """
     try:
+        insights = state.get("paper_insights", [])
+        selected = state.get("selected_papers", [])
+        themes = state.get("themes", [])
+        relationships = state.get("relationships", [])
+        errors = _errors(state)
         landscape = generate_landscape(
             state.get("topic", ""),
-            state.get("paper_insights", []),
-            state.get("themes", []),
-            state.get("relationships", []),
+            insights,
+            themes,
+            relationships,
             state.get("timeline", []),
             state.get("reading_path", []),
         )
+        complete = [i for i in insights if _complete_fulltext(i)]
+        abstract_only = [
+            i
+            for i in insights
+            if _status_value(i) == PaperAnalysisStatus.ANALYSIS_COMPLETE.value
+            and not _complete_fulltext(i)
+        ]
+        failed = [
+            i for i in insights if _status_value(i) == PaperAnalysisStatus.ANALYSIS_FAILED.value
+        ]
+        theme_errors = [e for e in errors if e.startswith("map/themes")]
+        rel_errors = [e for e in errors if e.startswith("map/relationships")]
+
+        def _stage(items: list, stage_errors: list[str]) -> str:
+            # A stage that ran cleanly succeeded even when legitimately empty
+            # (a single-paper landscape has no relationships); recorded
+            # fallback errors are what mark partial/failed output.
+            if stage_errors:
+                return "partial" if items else "failed"
+            return "complete"
+
+        themes_state = _stage(themes, theme_errors)
+        rels_state = _stage(relationships, rel_errors)
         meta = dict(state.get("run_metadata", {}))
-        meta.update({"status": "completed"})
+        if not complete:
+            overall = RunStatus.FAILED
+        elif (
+            len(complete) < len(selected) or themes_state != "complete" or rels_state != "complete"
+        ):
+            overall = RunStatus.PARTIAL
+        else:
+            overall = RunStatus.COMPLETE
+        pipeline_status = {
+            "raw_count": meta.get("raw_count", 0),
+            "candidate_count": meta.get("candidate_count", 0),
+            "canonical_count": meta.get("canonical_count", 0),
+            "selected_count": len(selected),
+            "parsed_count": meta.get("parsed_count", 0),
+            "analyses_complete": len(complete),
+            "analyses_abstract_only": len(abstract_only),
+            "analyses_failed": len(failed),
+            "themes": themes_state,
+            "relationships": rels_state,
+            "overall": overall.value,
+        }
+        meta.update(
+            {
+                "status": "completed",
+                "overall": overall.value,
+                "pipeline_status": pipeline_status,
+            }
+        )
         return {"research_landscape": landscape, "run_metadata": meta}
     except Exception as exc:  # noqa: BLE001
         return {"errors": [*_errors(state), f"landscape: {exc}"]}

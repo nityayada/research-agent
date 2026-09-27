@@ -139,9 +139,7 @@ def test_select_final_papers_prefers_complete_insights():
         architecture="a",
     )
     incomplete = _insight("1", "Empty high")
-    selected, selected_insights = select_final_papers(
-        [incomplete, complete], papers, final_count=1
-    )
+    selected, selected_insights = select_final_papers([incomplete, complete], papers, final_count=1)
     assert selected[0].paper_id == "2"
     assert selected_insights[0].paper_id == "2"
 

@@ -1,8 +1,13 @@
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+# Explicit sentinel for honestly-absent information. The pipeline must emit
+# this instead of inventing content — and must never render it as a blank or
+# a fake conclusion.
+NOT_REPORTED = "Not explicitly reported in the paper."
 
 
 class PaperRole(str, Enum):
@@ -13,6 +18,41 @@ class PaperRole(str, Enum):
     EVALUATION = "evaluation"
     APPLICATION = "application"
     RECENT_DIRECTION = "recent_direction"
+
+
+class PaperAnalysisStatus(str, Enum):
+    """Per-paper lifecycle: discovery -> selection -> extraction -> analysis."""
+
+    DISCOVERED = "discovered"
+    SELECTED = "selected"
+    PDF_EXTRACTED = "pdf_extracted"
+    ANALYSIS_PENDING = "analysis_pending"
+    ANALYZING = "analyzing"
+    ANALYSIS_COMPLETE = "analysis_complete"
+    ANALYSIS_FAILED = "analysis_failed"
+
+
+class RunStatus(str, Enum):
+    """Overall run truth (reported in run_metadata, never implied by `completed`)."""
+
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    FAILED = "failed"
+
+
+class FailureCategory(str, Enum):
+    """Shared LLM-failure taxonomy (router, storage, API, UI all use this)."""
+
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    RATE_LIMITED = "rate_limited"
+    TIMEOUT = "timeout"
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
+    INVALID_RESPONSE = "invalid_response"
+    MALFORMED_JSON = "malformed_json"
+    CONTEXT_LENGTH = "context_length"
+    AUTH_OR_CONFIG = "auth_or_config"
+    RETIRED_MODEL = "retired_model"
+    UNKNOWN = "unknown"
 
 
 class PaperMetadata(BaseModel):
@@ -44,6 +84,11 @@ class Evidence(BaseModel):
     page: int | None = None
     section: str | None = None
     paragraph_id: str | None = None
+    # Traceability into the stored extraction: which chunk the claim came from
+    # and the verbatim source span. An item whose quote does not verify
+    # verbatim against the supplied text is dropped, never stored.
+    chunk_id: str | None = None
+    quote: str | None = None
 
 
 class PaperInsight(BaseModel):
@@ -67,6 +112,26 @@ class PaperInsight(BaseModel):
     paper_role: PaperRole | None = None
     evidence: list[Evidence] = Field(default_factory=list)
     is_metadata_only: bool = False
+    # --- analysis state & provenance (honest status, never implied) ---
+    status: PaperAnalysisStatus = PaperAnalysisStatus.ANALYSIS_COMPLETE
+    source_scope: Literal["full_text", "abstract_only"] = "full_text"
+    model: str | None = None
+    provider: str | None = None
+    analyzed_at: str | None = None
+    schema_version: str | None = None
+    prompt_version: str | None = None
+    analysis_error: str | None = None
+    analysis_fail_category: str | None = None
+    # Evidence grouped by the insight field it supports ("method",
+    # "results", ...); derived from each item's field tag. The flat
+    # `evidence` list is kept for backward compatibility.
+    field_evidence: dict[str, list[Evidence]] = Field(default_factory=dict)
+    # What they measured and what it showed, in prose (the flat
+    # datasets/baselines/metrics lists are the itemized counterpart).
+    evaluation_summary: str = ""
+    # Labelled abstract-derived fallback shown only when full-text analysis
+    # failed. Excluded from completeness math and theme input by contract.
+    abstract_only_summary: str = ""
 
 
 class ResearchTheme(BaseModel):

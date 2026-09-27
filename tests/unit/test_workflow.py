@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from research_agent.models.schemas import (
+    PaperAnalysisStatus,
     PaperInsight,
     PaperMetadata,
     PaperRole,
@@ -15,6 +16,17 @@ from research_agent.models.schemas import (
 from research_agent.workflows import nodes
 from research_agent.workflows.graph import build_graph, run_research
 from research_agent.workflows.state import initial_state
+
+
+@pytest.fixture(autouse=True)
+def _isolated_analysis_store(tmp_path, monkeypatch):
+    """extract_node persists analyses to SQLite: point it at a temp DB so
+    tests exercise the real path without touching repo data."""
+    from research_agent.config.settings import settings
+    from research_agent.storage import db as store
+
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
+    store.init_db()
 
 
 def make_paper(paper_id: str = "1") -> PaperMetadata:
@@ -244,7 +256,8 @@ async def test_select_node_never_exceeds_final_count():
 @pytest.mark.asyncio
 async def test_select_node_guarantees_canonical_with_placeholder():
     # A canonical paper that failed to parse (no insight at all) must still
-    # land a final slot via a metadata-derived placeholder insight.
+    # land a final slot — as a failed-status record with a labelled abstract
+    # fallback, never with invented content.
     normal = make_paper("1")
     normal.combined_score = 0.9
     canonical = make_paper("1706.03762")
@@ -263,9 +276,10 @@ async def test_select_node_guarantees_canonical_with_placeholder():
     assert selected_ids == ["1706.03762", "1"]  # canonical first
     insight_by_id = {i.paper_id: i for i in out["paper_insights"]}
     placeholder = insight_by_id["1706.03762"]
-    assert placeholder.paper_role == PaperRole.FOUNDATIONAL
+    assert placeholder.status == PaperAnalysisStatus.ANALYSIS_FAILED
     assert placeholder.is_metadata_only is True
     assert placeholder.problem  # abstract-derived summary
+    assert "guaranteed a slot" not in (placeholder.key_idea or "")  # nothing invented
     assert any("canonical paper" in e for e in out["errors"])
 
 
@@ -291,30 +305,45 @@ async def test_select_node_upgrades_rate_limited_canonical_insight():
 
 
 @pytest.mark.asyncio
-async def test_extract_node_metadata_fallback_warns_once_per_paper():
-    # When extraction returns metadata-only insights (degraded LLM), skip the
-    # per-field validate noise entirely: one concise warning per paper + one
-    # global "llm-degraded" warning.
+async def test_extract_node_failure_yields_failed_status_not_fake():
+    # When every model fails, each paper gets a failed-status record with a
+    # labelled abstract fallback (never a fake "complete" insight), the real
+    # category travels with it, and failed_papers names the papers.
+    from research_agent.llm.router import LLMAllModelsFailed
+
     papers = [make_paper("1"), make_paper("2")]
-    meta1 = make_insight("1")
-    meta1.is_metadata_only = True
-    meta2 = make_insight("2")
-    meta2.is_metadata_only = True
+    failure = LLMAllModelsFailed(
+        [
+            {
+                "provider": "groq",
+                "model": "openai/gpt-oss-120b",
+                "category": "quota_exhausted",
+                "error": "RateLimitError: tokens per day exceeded",
+            }
+        ]
+    )
     docs = [
         {"paper_id": "1", "text": "t", "sections": []},
         {"paper_id": "2", "text": "t", "sections": []},
     ]
-    with (
-        patch.object(nodes, "extract_insights", AsyncMock(side_effect=[meta1, meta2])),
-        patch.object(nodes, "is_llm_degraded", return_value=True),
-    ):
+    with patch.object(nodes, "extract_insights", AsyncMock(side_effect=failure)):
         out = await nodes.extract_node(
             {**initial_state("RAG"), "selected_papers": papers, "documents": docs}
         )
     assert [i.paper_id for i in out["paper_insights"]] == ["1", "2"]
-    assert not any("validate" in e for e in out["errors"])
-    assert sum("metadata summary used" in e for e in out["errors"]) == 2
-    assert sum("llm-degraded" in e for e in out["errors"]) == 1
+    for insight in out["paper_insights"]:
+        assert insight.status == PaperAnalysisStatus.ANALYSIS_FAILED
+        assert insight.analysis_fail_category == "quota_exhausted"
+        assert insight.is_metadata_only is True
+    assert sum("full-text analysis unavailable" in e for e in out["errors"]) == 2
+    assert out["run_metadata"]["failed_papers"] == ["1", "2"]
+    # Failed analyses persist too — that is how retries know what to redo.
+    from research_agent.storage import db as store
+
+    with store.session_scope() as session:
+        row = session.query(store.PaperModel).filter_by(paper_id="1").one_or_none()
+        assert row is not None
+        assert row.analysis_status == "analysis_failed"
 
 
 @pytest.mark.asyncio
@@ -520,23 +549,149 @@ async def test_map_node_records_mapping_failure_reasons():
 
 @pytest.mark.asyncio
 async def test_extract_node_reports_real_llm_failure_reason():
-    # When extraction degrades for a non-quota reason (retired model, bad
-    # key), the per-paper warning must name it — not "LLM quota exhausted".
+    # When extraction fails for a non-quota reason (retired model, bad key),
+    # the per-paper record must name it — not "LLM quota exhausted".
+    from research_agent.llm.router import LLMAllModelsFailed
+
     paper = make_paper("9")
-    meta = make_insight("9")
-    meta.is_metadata_only = True
+    failure = LLMAllModelsFailed(
+        [
+            {
+                "provider": "groq",
+                "model": "x",
+                "category": "retired_model",
+                "error": "BadRequestError: model `x` has been decommissioned",
+            }
+        ]
+    )
     doc = {"paper_id": "9", "text": "t", "sections": []}
-    with (
-        patch.object(nodes, "extract_insights", AsyncMock(return_value=meta)),
-        patch.object(
-            nodes,
-            "last_llm_error",
-            return_value="BadRequestError: model `x` has been decommissioned",
-        ),
-        patch.object(nodes, "is_llm_degraded", return_value=True),
-    ):
+    with patch.object(nodes, "extract_insights", AsyncMock(side_effect=failure)):
         out = await nodes.extract_node(
             {**initial_state("RAG"), "selected_papers": [paper], "documents": [doc]}
         )
     assert any("decommissioned" in e for e in out["errors"])
-    assert not any("LLM quota exhausted; metadata summary used" in e for e in out["errors"])
+    assert any("retired_model" in e for e in out["errors"])
+    (insight,) = out["paper_insights"]
+    assert insight.analysis_fail_category == "retired_model"
+    assert "decommissioned" in (insight.analysis_error or "")
+
+
+def _landscape_state(papers, insights, errors=None):
+    from research_agent.models.schemas import ResearchTheme
+
+    return {
+        **initial_state("RAG"),
+        "selected_papers": papers,
+        "paper_insights": insights,
+        "themes": [ResearchTheme(theme="T", description="d", papers=["1"])],
+        "relationships": [],
+        "timeline": [],
+        "reading_path": [],
+        "errors": errors or [],
+        "run_metadata": {"parsed_count": len(papers)},
+    }
+
+
+@pytest.mark.asyncio
+async def test_landscape_node_reports_complete_when_all_succeed():
+    papers = [make_paper("1")]
+    out = await nodes.landscape_node(_landscape_state(papers, [make_insight("1")]))
+    assert out["run_metadata"]["status"] == "completed"
+    assert out["run_metadata"]["overall"] == "complete"
+    assert out["run_metadata"]["pipeline_status"]["analyses_complete"] == 1
+    assert out["run_metadata"]["pipeline_status"]["overall"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_landscape_node_reports_partial_when_analysis_failed():
+    from research_agent.extraction.paper_extractor import build_failed_insight
+
+    papers = [make_paper("1"), make_paper("2")]
+    failed = build_failed_insight(make_paper("2"), "quota exhausted", "quota_exhausted")
+    out = await nodes.landscape_node(_landscape_state(papers, [make_insight("1"), failed]))
+    assert out["run_metadata"]["overall"] == "partial"
+    status = out["run_metadata"]["pipeline_status"]
+    assert status["analyses_complete"] == 1
+    assert status["analyses_failed"] == 1
+    assert status["overall"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_landscape_node_reports_failed_when_nothing_usable():
+    from research_agent.extraction.paper_extractor import build_failed_insight
+
+    papers = [make_paper("1")]
+    failed = build_failed_insight(make_paper("1"), "quota exhausted", "quota_exhausted")
+    out = await nodes.landscape_node(_landscape_state(papers, [failed]))
+    assert out["run_metadata"]["overall"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_extract_node_uses_abstract_scope_without_text():
+    # A parsed-but-empty document falls back to abstract-scope analysis, and
+    # the scope travels into the extractor call.
+    paper = make_paper("1")
+    paper.abstract = "Abstract about retrieval methods."
+    doc = {"paper_id": "1", "text": "", "digest": "", "sections": []}
+    returned = make_insight("1")
+    with patch.object(nodes, "extract_insights", AsyncMock(return_value=returned)) as mock:
+        out = await nodes.extract_node(
+            {**initial_state("RAG"), "selected_papers": [paper], "documents": [doc]}
+        )
+    assert mock.await_count == 1
+    assert mock.call_args.kwargs.get("scope") == "abstract_only"
+    assert mock.call_args.args[1] == "Abstract about retrieval methods."
+    assert out["paper_insights"] == [returned]
+
+
+@pytest.mark.asyncio
+async def test_extract_node_fails_honestly_without_any_source():
+    paper = make_paper("1")
+    paper.abstract = ""
+    doc = {"paper_id": "1", "text": "", "digest": "", "sections": []}
+    with patch.object(nodes, "extract_insights", AsyncMock()) as mock:
+        out = await nodes.extract_node(
+            {**initial_state("RAG"), "selected_papers": [paper], "documents": [doc]}
+        )
+    mock.assert_not_called()
+    (insight,) = out["paper_insights"]
+    assert insight.status == PaperAnalysisStatus.ANALYSIS_FAILED
+    assert out["run_metadata"]["failed_papers"] == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_extract_node_deep_pass_only_for_top_papers(monkeypatch):
+    from research_agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "LLM_DEEP_PASS_TOP_N", 1)
+    top = make_paper("top")
+    top.combined_score = 0.9
+    low = make_paper("low")
+    low.combined_score = 0.1
+    sections = [
+        {
+            "title": "Model Architecture",
+            "number": "3",
+            "level": 1,
+            "content": "architecture details here",
+            "page": 3,
+            "char_start": 0,
+            "char_end": 10,
+        }
+    ]
+    docs = [
+        {"paper_id": "top", "text": "t", "digest": "d", "sections": sections},
+        {"paper_id": "low", "text": "t", "digest": "d", "sections": sections},
+    ]
+    seen: dict = {}
+
+    async def fake_extract(paper, *args, **kwargs):
+        seen[paper.paper_id] = kwargs.get("deep_pass_sections")
+        return make_insight(paper.paper_id)
+
+    with patch.object(nodes, "extract_insights", side_effect=fake_extract):
+        await nodes.extract_node(
+            {**initial_state("RAG"), "selected_papers": [top, low], "documents": docs}
+        )
+    assert seen["top"] == ["Model Architecture"]
+    assert seen["low"] in (None, [])

@@ -185,3 +185,64 @@ def test_log_llm_call_appends_observability_row(tmp_db):
 def test_analysis_version_constants_exist():
     assert ANALYSIS_SCHEMA_VERSION == "1"
     assert ANALYSIS_PROMPT_VERSION == "1"
+
+
+def test_save_analysis_persists_complete_and_failed(tmp_db):
+    from research_agent.models.schemas import (
+        Evidence,
+        PaperAnalysisStatus,
+        PaperInsight,
+    )
+    from research_agent.storage.db import (
+        PaperInsightModel,
+        PaperModel,
+        save_analysis,
+        session_scope,
+    )
+
+    complete = PaperInsight(
+        paper_id="c",
+        title="C",
+        year=2024,
+        problem="p",
+        research_question="q",
+        key_idea="k",
+        method="m",
+        architecture="a",
+        paper_role=None,
+        evidence=[Evidence(claim="c", section="S", page=2)],
+        status=PaperAnalysisStatus.ANALYSIS_COMPLETE,
+        source_scope="full_text",
+        model="openai/gpt-oss-120b",
+        provider="groq",
+    )
+    failed = PaperInsight(
+        paper_id="f",
+        title="F",
+        problem="abstract words",
+        is_metadata_only=True,
+        status=PaperAnalysisStatus.ANALYSIS_FAILED,
+        source_scope="abstract_only",
+        analysis_error="quota exhausted",
+        analysis_fail_category="quota_exhausted",
+        abstract_only_summary="Problem (from abstract): abstract words",
+    )
+    with session_scope() as session:
+        save_analysis(session, complete)
+        save_analysis(session, failed)
+    with session_scope() as session:
+        rows = {r.paper_id: r for r in session.query(PaperInsightModel).all()}
+        assert rows["c"].status == "analysis_complete"
+        assert rows["c"].model == "openai/gpt-oss-120b"
+        assert rows["f"].status == "analysis_failed"
+        assert "abstract words" in rows["f"].problem
+        papers = {p.paper_id: p for p in session.query(PaperModel).all()}
+        assert papers["c"].analysis_status == "analysis_complete"
+        assert papers["c"].analysis_model == "openai/gpt-oss-120b"
+        assert papers["c"].retry_count == 1
+        assert papers["f"].analysis_status == "analysis_failed"
+        assert papers["f"].analysis_fail_category == "quota_exhausted"
+        # Re-saving bumps the retry counter (retry history is visible).
+        save_analysis(session, failed)
+        retried = session.query(PaperModel).filter_by(paper_id="f").one()
+        assert retried.retry_count == 2

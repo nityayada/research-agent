@@ -249,6 +249,7 @@ class LLMClient:
         max_tokens: int = 2048,
         temperature: float = 0.3,
         retries: int = 3,
+        respect_circuit: bool = True,
     ) -> dict[str, Any]:
         """Request structured JSON, degrading gracefully across providers.
 
@@ -257,12 +258,21 @@ class LLMClient:
         2. Loose ``json_object`` mode + ``json.loads`` (for models without
            schema support, e.g. smaller Qwen/distill models on Groq).
         3. Plain completion + extract the first ``{...}`` block and parse it.
+
+        ``respect_circuit=False`` is for the multi-model router: it manages
+        per-model eligibility itself, so one model's quota must not trip the
+        process-wide guard for the next model. Failure *reporting*
+        (_note_llm_error) still runs either way.
         """
         import asyncio
 
+        def _blocked() -> bool:
+            return respect_circuit and _is_degraded()
+
         last_error: Exception | None = None
         for attempt in range(1, retries + 1):
-            _guard_degraded(self.model)
+            if respect_circuit:
+                _guard_degraded(self.model)
             try:
                 return await self._complete_json_schema(
                     messages, response_schema, max_tokens, temperature
@@ -271,23 +281,25 @@ class LLMClient:
                 last_error = exc
                 _note_llm_error(exc)
                 _raise_if_terminal(exc)
-            if not _is_degraded():
+            if not _blocked():
                 try:
                     return await self._complete_json_object(messages, max_tokens, temperature)
                 except Exception as exc:  # noqa: BLE001
                     last_error = exc
                     _note_llm_error(exc)
                     _raise_if_terminal(exc)
-            if attempt < retries and not _is_degraded():
+            if attempt < retries and not _blocked():
                 await asyncio.sleep(_retry_delay(attempt, last_error))
-        _guard_degraded(self.model)
+        if respect_circuit:
+            _guard_degraded(self.model)
         try:
             return await self._complete_json_raw(messages, max_tokens, temperature)
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             _note_llm_error(exc)
             _raise_if_terminal(exc)
-            _guard_degraded(self.model)
+            if respect_circuit:
+                _guard_degraded(self.model)
         _remember_final_failure(last_error)
         raise RuntimeError(
             f"LLM call failed after {retries} attempts (model={self.model}): "
@@ -371,12 +383,16 @@ class LLMClient:
         max_tokens: int = 1024,
         temperature: float = 0.5,
         retries: int = 3,
+        respect_circuit: bool = True,
     ) -> str:
+        """Plain completion. ``respect_circuit=False`` is for the multi-model
+        router (see complete_json)."""
         import asyncio
 
         last_error: Exception | None = None
         for attempt in range(1, retries + 1):
-            _guard_degraded(self.model)
+            if respect_circuit:
+                _guard_degraded(self.model)
             try:
                 response = await self.client.chat.completions.create(
                     model=self.model,
@@ -391,8 +407,9 @@ class LLMClient:
                 last_error = exc
                 _note_llm_error(exc)
                 _raise_if_terminal(exc)
-                if attempt < retries and not _is_degraded():
+                if attempt < retries and not (respect_circuit and _is_degraded()):
                     await asyncio.sleep(_retry_delay(attempt, last_error))
-        _guard_degraded(self.model)
+        if respect_circuit:
+            _guard_degraded(self.model)
         _remember_final_failure(last_error)
         raise RuntimeError(f"LLM call failed after {retries} attempts") from last_error

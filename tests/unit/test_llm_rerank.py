@@ -20,10 +20,12 @@ async def test_llm_rerank_basic():
         {"paper_id": "2", "relevance": 0.3, "role": "application", "reason": "Minor relevance"},
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(return_value=mock_result)
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(
+        return_value=(mock_result, {"provider": "groq", "model": "m", "attempts": 1})
+    )
 
-    with patch("research_agent.ranking.llm_rerank.LLMClient", return_value=mock_client):
+    with patch("research_agent.ranking.llm_rerank.get_router", return_value=mock_router):
         result = await llm_rerank(papers, topic="RAG", top_k=2)
 
     assert len(result) == 2
@@ -39,10 +41,10 @@ async def test_llm_rerank_fallback_on_error():
         PaperMetadata(paper_id="2", title="Other paper", abstract="test"),
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
 
-    with patch("research_agent.ranking.llm_rerank.LLMClient", return_value=mock_client):
+    with patch("research_agent.ranking.llm_rerank.get_router", return_value=mock_router):
         result = await llm_rerank(papers, topic="RAG", top_k=2)
 
     assert len(result) == 2

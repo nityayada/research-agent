@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from research_agent.llm.client import LLMClient
+from research_agent.llm.router import get_router
 from research_agent.models.schemas import PaperInsight, Relationship, ResearchTheme
 
 _THEME_PROMPT = """Given a set of research papers with their extracted insights, identify the major research themes that emerge across them.
@@ -38,7 +38,7 @@ async def detect_themes(
     """Detect themes; on LLM failure returns the deterministic fallback AND
     appends the reason to `errors` (when given) so the pipeline can say why
     instead of silently rendering a "general" theme."""
-    client = LLMClient()
+    router = get_router()
 
     papers_json = [
         {
@@ -54,7 +54,7 @@ async def detect_themes(
     ]
 
     try:
-        result = await client.complete_json(
+        result, _prov = await router.complete_json(
             # Single user message (persona merged in): gpt-oss-class
             # models are instructed to avoid system prompts on Groq.
             messages=[
@@ -84,7 +84,7 @@ async def detect_themes(
             },
             max_tokens=4096,
             temperature=0.5,
-            retries=3,
+            stage="themes",
         )
 
         themes = [
@@ -146,7 +146,7 @@ async def detect_relationships(
     insights: list[PaperInsight],
     errors: list[str] | None = None,
 ) -> list[Relationship]:
-    client = LLMClient()
+    router = get_router()
 
     papers_json = [
         {
@@ -162,7 +162,7 @@ async def detect_relationships(
     ]
 
     try:
-        result = await client.complete_json(
+        result, _prov = await router.complete_json(
             # Single user message (persona merged in): gpt-oss-class
             # models are instructed to avoid system prompts on Groq.
             messages=[
@@ -205,7 +205,7 @@ async def detect_relationships(
             },
             max_tokens=4096,
             temperature=0.5,
-            retries=3,
+            stage="relationships",
         )
 
         return [

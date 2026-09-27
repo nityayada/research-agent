@@ -381,3 +381,151 @@ def test_failed_job_reports_error():
             time.sleep(0.05)
         assert status["status"] == "failed"
         assert "boom" in (status["error"] or "")
+
+
+def _retry_job() -> dict:
+    from research_agent.models.schemas import PaperAnalysisStatus
+
+    ok_paper = PaperMetadata(paper_id="ok", title="OK", abstract="a")
+    bad_paper = PaperMetadata(paper_id="bad", title="Bad", abstract="b")
+    ok_insight = PaperInsight(
+        paper_id="ok",
+        title="OK",
+        problem="p",
+        research_question="q",
+        key_idea="k",
+        method="m",
+        architecture="a",
+        status=PaperAnalysisStatus.ANALYSIS_COMPLETE,
+        source_scope="full_text",
+    )
+    bad_insight = PaperInsight(
+        paper_id="bad",
+        title="Bad",
+        problem="b",
+        is_metadata_only=True,
+        status=PaperAnalysisStatus.ANALYSIS_FAILED,
+        source_scope="abstract_only",
+        analysis_fail_category="quota_exhausted",
+    )
+    return {
+        "research_id": "r1",
+        "topic": "RAG",
+        "status": "completed",
+        "stage": "completed",
+        "progress": 1.0,
+        "error": None,
+        "errors": [],
+        "run_metadata": {"overall": "partial"},
+        "result": {
+            "topic": "RAG",
+            "selected_papers": [ok_paper, bad_paper],
+            "documents": [
+                {"paper_id": "ok", "text": "ok text", "sections": []},
+                {"paper_id": "bad", "text": "bad text", "sections": []},
+            ],
+            "paper_insights": [ok_insight, bad_insight],
+            "themes": [],
+            "relationships": [],
+            "timeline": [],
+            "reading_path": [],
+            "research_landscape": {"topic": "RAG"},
+            "errors": [],
+            "run_metadata": {"overall": "partial"},
+        },
+    }
+
+
+def test_retry_analysis_reruns_only_failed_papers():
+    from research_agent.workflows import nodes as workflow_nodes
+
+    app = create_app()
+    app.state.jobs["r1"] = _retry_job()
+    fixed = PaperInsight(
+        paper_id="bad",
+        title="Bad",
+        problem="p",
+        research_question="q",
+        key_idea="k",
+        method="m",
+        architecture="a",
+    )
+    seen: dict = {}
+
+    async def fake_extract(state):
+        seen["selected"] = [p.paper_id for p in state["selected_papers"]]
+        return {
+            "paper_insights": [fixed],
+            "errors": [],
+            "run_metadata": dict(state.get("run_metadata", {})),
+        }
+
+    async def _passthrough(state):
+        return {}
+
+    with (
+        patch.object(workflow_nodes, "extract_node", side_effect=fake_extract),
+        patch.object(workflow_nodes, "select_node", side_effect=_passthrough),
+        patch.object(workflow_nodes, "map_node", side_effect=_passthrough),
+        patch.object(workflow_nodes, "timeline_node", side_effect=_passthrough),
+        patch.object(workflow_nodes, "reading_path_node", side_effect=_passthrough),
+        patch.object(
+            workflow_nodes,
+            "landscape_node",
+            AsyncMock(
+                return_value={
+                    "research_landscape": {"topic": "RAG"},
+                    "run_metadata": {"overall": "complete"},
+                }
+            ),
+        ),
+        TestClient(app) as client,
+    ):
+        resp = client.post("/research/r1/retry-analysis")
+        assert resp.status_code == 202
+        body = resp.json()
+        # Only the failed paper is retried; the complete one is untouched.
+        assert body["retried"] == ["bad"]
+        assert body["needs_parse"] == []
+        status = _wait_for(client, "r1")
+        assert status["status"] == "completed"
+    assert seen["selected"] == ["bad"]
+    insights = {i.paper_id: i for i in app.state.jobs["r1"]["result"]["paper_insights"]}
+    assert insights["bad"].problem == "p"
+    assert insights["ok"].problem == "p"  # untouched original still present
+
+
+def test_retry_analysis_reports_papers_needing_parse():
+    app = create_app()
+    job = _retry_job()
+    # "bad" has no stored document: retry cannot proceed without re-download.
+    job["result"]["documents"] = [d for d in job["result"]["documents"] if d["paper_id"] != "bad"]
+    app.state.jobs["r1"] = job
+    with TestClient(app) as client:
+        resp = client.post("/research/r1/retry-analysis")
+        assert resp.status_code == 202
+        body = resp.json()
+        assert body["retried"] == []
+        assert body["needs_parse"] == ["bad"]
+
+
+def test_retry_analysis_nothing_to_do_when_all_complete():
+    from research_agent.models.schemas import PaperAnalysisStatus
+
+    app = create_app()
+    job = _retry_job()
+    for insight in job["result"]["paper_insights"]:
+        insight.status = PaperAnalysisStatus.ANALYSIS_COMPLETE
+        insight.source_scope = "full_text"
+    app.state.jobs["r1"] = job
+    with TestClient(app) as client:
+        resp = client.post("/research/r1/retry-analysis")
+        assert resp.status_code == 202
+        assert resp.json()["retried"] == []
+        assert "nothing to retry" in resp.json()["detail"]
+
+
+def test_retry_analysis_unknown_job_404s():
+    app = create_app()
+    with TestClient(app) as client:
+        assert client.post("/research/nope/retry-analysis").status_code == 404

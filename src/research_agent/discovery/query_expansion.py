@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from research_agent.config.settings import settings
-from research_agent.llm.client import LLMClient
+from research_agent.llm.router import get_router
 
 _EXPANSION_PROMPT = """Given a research topic, generate {n} related search queries that would help discover relevant academic papers on arXiv.
 
@@ -58,9 +58,9 @@ async def expand_queries(topic: str, n: int = 6) -> dict:
             "no LLM_API_KEY configured; used rule-based queries (no canonical titles)",
         )
 
-    client = LLMClient()
+    router = get_router()
     try:
-        result = await client.complete_json(
+        result, _prov = await router.complete_json(
             # Single user message (persona merged in): gpt-oss-class models
             # are instructed to avoid system prompts on Groq.
             messages=[
@@ -82,7 +82,7 @@ async def expand_queries(topic: str, n: int = 6) -> dict:
             },
             max_tokens=768,
             temperature=0.5,
-            retries=2,
+            stage="expand_queries",
         )
         queries = result.get("queries", [])
         if not queries:

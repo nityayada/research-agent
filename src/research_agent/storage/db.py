@@ -300,6 +300,63 @@ def import_parsed_json(
     return True
 
 
+def save_analysis(session, insight) -> None:
+    """Persist a validated (or failed-status) PaperInsight and roll its state
+    into the parent paper row. ``insight`` is a PaperInsight pydantic model;
+    failed records persist too — that is how retries know what to redo."""
+    from research_agent.models.schemas import PaperAnalysisStatus
+
+    row = session.query(PaperInsightModel).filter_by(paper_id=insight.paper_id).one_or_none()
+    if row is None:
+        row = PaperInsightModel(paper_id=insight.paper_id, title=insight.title)
+        session.add(row)
+    row.title = insight.title
+    row.year = insight.year
+    row.problem = insight.problem or ""
+    row.research_question = insight.research_question or ""
+    row.key_idea = insight.key_idea or ""
+    row.method = insight.method or ""
+    row.architecture = insight.architecture or ""
+    row.datasets = json.dumps(list(insight.datasets or []))
+    row.baselines = json.dumps(list(insight.baselines or []))
+    row.metrics = json.dumps(list(insight.metrics or []))
+    row.results = json.dumps(list(insight.results or []))
+    row.main_contribution = json.dumps(list(insight.main_contribution or []))
+    row.limitations = json.dumps(list(insight.limitations or []))
+    row.assumptions = json.dumps(list(insight.assumptions or []))
+    row.research_area = json.dumps(list(insight.research_area or []))
+    row.related_concepts = json.dumps(list(insight.related_concepts or []))
+    row.paper_role = insight.paper_role.value if insight.paper_role else None
+    row.evidence = json.dumps([e.model_dump(mode="json") for e in (insight.evidence or [])])
+    status = insight.status
+    if isinstance(status, PaperAnalysisStatus):
+        row.status = status.value
+    else:
+        row.status = str(status or PaperAnalysisStatus.ANALYSIS_FAILED.value)
+    row.source_scope = insight.source_scope or "full_text"
+    row.model = insight.model
+    row.provider = insight.provider
+    row.analyzed_at = insight.analyzed_at or _now_iso()
+    row.schema_version = insight.schema_version or ANALYSIS_SCHEMA_VERSION
+    row.prompt_version = insight.prompt_version or ANALYSIS_PROMPT_VERSION
+    session.flush()
+
+    paper = session.query(PaperModel).filter_by(paper_id=insight.paper_id).one_or_none()
+    if paper is None:
+        paper = PaperModel(paper_id=insight.paper_id, title=insight.title)
+        session.add(paper)
+    paper.analysis_status = row.status
+    paper.analysis_fail_category = insight.analysis_fail_category
+    paper.analysis_error = (insight.analysis_error or "")[:500] if insight.analysis_error else None
+    paper.analysis_model = insight.model
+    paper.analysis_provider = insight.provider
+    paper.analyzed_at = row.analyzed_at
+    paper.analysis_schema_version = row.schema_version
+    paper.analysis_prompt_version = row.prompt_version
+    paper.retry_count = (paper.retry_count or 0) + 1
+    session.flush()
+
+
 def log_llm_call(
     session,
     stage: str,

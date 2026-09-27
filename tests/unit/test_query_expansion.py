@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from research_agent.discovery.query_expansion import expand_queries, rule_based_expansion
-from research_agent.llm.client import LLMClient
 
 
 def test_rule_based_expansion():
@@ -26,13 +25,15 @@ async def test_expand_queries_with_llm():
         "queries": ["retrieval augmented generation", "knowledge intensive NLP"],
         "canonical_titles": ["Attention Is All You Need"],
     }
-    mock_client = AsyncMock(spec=LLMClient)
-    mock_client.complete_json = AsyncMock(return_value=mock_result)
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(
+        return_value=(mock_result, {"provider": "groq", "model": "m", "attempts": 1})
+    )
 
     with (
         patch(
-            "research_agent.discovery.query_expansion.LLMClient",
-            return_value=mock_client,
+            "research_agent.discovery.query_expansion.get_router",
+            return_value=mock_router,
         ),
         patch(
             "research_agent.discovery.query_expansion.settings.LLM_API_KEY",
@@ -57,12 +58,12 @@ async def test_expand_queries_fallback_no_key():
 
 @pytest.mark.asyncio
 async def test_expand_queries_fallback_on_error():
-    mock_client = AsyncMock(spec=LLMClient)
-    mock_client.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
     with (
         patch(
-            "research_agent.discovery.query_expansion.LLMClient",
-            return_value=mock_client,
+            "research_agent.discovery.query_expansion.get_router",
+            return_value=mock_router,
         ),
         patch(
             "research_agent.discovery.query_expansion.settings.LLM_API_KEY",

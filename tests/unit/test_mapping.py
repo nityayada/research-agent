@@ -74,10 +74,12 @@ async def test_detect_themes():
         }
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(return_value=mock_result)
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(
+        return_value=(mock_result, {"provider": "groq", "model": "m", "attempts": 1})
+    )
 
-    with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
+    with patch("research_agent.mapping.theme_relationship.get_router", return_value=mock_router):
         themes = await detect_themes(insights)
 
     assert len(themes) == 1
@@ -91,10 +93,10 @@ async def test_detect_themes_fallback():
         make_insight("1", ["RAG"]),
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
 
-    with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
+    with patch("research_agent.mapping.theme_relationship.get_router", return_value=mock_router):
         errors: list[str] = []
         themes = await detect_themes(insights, errors=errors)
 
@@ -110,10 +112,12 @@ async def test_detect_themes_fallback_on_empty_result():
         make_insight("2", ["RAG"]),
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(return_value=[])
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(
+        return_value=([], {"provider": "groq", "model": "m", "attempts": 1})
+    )
 
-    with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
+    with patch("research_agent.mapping.theme_relationship.get_router", return_value=mock_router):
         themes = await detect_themes(insights)
 
     assert len(themes) >= 1
@@ -137,10 +141,12 @@ async def test_detect_relationships():
         }
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(return_value=mock_result)
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(
+        return_value=(mock_result, {"provider": "groq", "model": "m", "attempts": 1})
+    )
 
-    with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
+    with patch("research_agent.mapping.theme_relationship.get_router", return_value=mock_router):
         rels = await detect_relationships(insights)
 
     assert len(rels) == 1
@@ -157,10 +163,10 @@ async def test_detect_relationships_fallback():
         make_insight("2", ["RAG"]),
     ]
 
-    mock_client = AsyncMock()
-    mock_client.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
+    mock_router = AsyncMock()
+    mock_router.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
 
-    with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
+    with patch("research_agent.mapping.theme_relationship.get_router", return_value=mock_router):
         errors: list[str] = []
         rels = await detect_relationships(insights, errors=errors)
 

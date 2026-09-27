@@ -3,7 +3,12 @@ from __future__ import annotations
 import math
 
 from research_agent.config.settings import settings
-from research_agent.models.schemas import PaperInsight, PaperMetadata, PaperRole
+from research_agent.models.schemas import (
+    PaperAnalysisStatus,
+    PaperInsight,
+    PaperMetadata,
+    PaperRole,
+)
 
 
 def _citation_normalized(papers: list[PaperMetadata]) -> dict[str, float]:
@@ -137,21 +142,27 @@ def select_final_papers(
     by_id = {i.paper_id: i for i in insights}
     required = ("problem", "research_question", "key_idea", "method", "architecture")
 
-    pairs: list[tuple[bool, PaperInsight, PaperMetadata]] = []
+    def _rank(insight: PaperInsight) -> tuple:
+        status = insight.status
+        status_value = status.value if isinstance(status, PaperAnalysisStatus) else status
+        failed = status_value != PaperAnalysisStatus.ANALYSIS_COMPLETE.value
+        abstract = (insight.source_scope or "full_text") != "full_text"
+        incomplete = not all(bool(getattr(insight, field, "")) for field in required)
+        return (failed, abstract, incomplete)
+
+    pairs: list[tuple[tuple[bool, bool, bool], PaperInsight, PaperMetadata]] = []
     for insight in insights:
         paper = papers_by_id.get(insight.paper_id)
         if paper is None:
             continue
-        complete = all(bool(getattr(insight, field, "")) for field in required)
-        pairs.append((complete, insight, paper))
+        pairs.append((_rank(insight), insight, paper))
 
     pairs.sort(
         key=lambda t: (
             t[0],
-            t[2].combined_score if t[2].combined_score is not None else 0.0,
-            t[2].llm_relevance if t[2].llm_relevance is not None else 0.0,
+            -(t[2].combined_score if t[2].combined_score is not None else 0.0),
+            -(t[2].llm_relevance if t[2].llm_relevance is not None else 0.0),
         ),
-        reverse=True,
     )
 
     selected = diversity_select([p for _, _, p in pairs], n=final_count)
