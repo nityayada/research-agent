@@ -27,12 +27,21 @@ class Settings(BaseSettings):
     # "low" keeps output-token burn (and quota pressure) minimal; reasoning
     # content is not needed for extraction/classification calls.
     LLM_REASONING_EFFORT: str = "low"
+    # Input budget (characters) for a single analysis LLM call. The old code
+    # truncated every paper to 3000 chars — 7.6% of a typical paper — which
+    # made results/limitations/architecture structurally unreachable. The
+    # digest builder selects section-aware chunks up to this budget instead
+    # (18k chars ≈ one chunk per section for a 15-page paper, so breadth —
+    # including the conclusion — survives).
+    LLM_ANALYSIS_CHAR_BUDGET: int = 18000
 
     # Embeddings
     EMBED_MODEL: str = "all-MiniLM-L6-v2"
 
     # Storage
-    DATABASE_URL: str = "sqlite+aiosqlite:///./data/app.db"
+    # Sync SQLAlchemy ORM: use the sync sqlite driver (aiosqlite URLs are
+    # rewritten to sqlite:// by storage.db.get_engine for compatibility).
+    DATABASE_URL: str = "sqlite:///./data/app.db"
 
     # ArXiv
     ARXIV_MAX_RESULTS: int = 50

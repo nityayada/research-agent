@@ -9,7 +9,12 @@ from research_agent.discovery.arxiv_client import search_many
 from research_agent.discovery.citation_client import enrich_citations
 from research_agent.discovery.dedup import deduplicate
 from research_agent.discovery.query_expansion import expand_queries
-from research_agent.extraction.paper_extractor import extract_insights, validate_insights
+from research_agent.extraction.chunker import chunk_document
+from research_agent.extraction.paper_extractor import (
+    build_analysis_digest,
+    extract_insights,
+    validate_insights,
+)
 from research_agent.extraction.pdf_processor import process_paper
 from research_agent.llm.client import is_llm_degraded, last_llm_error
 from research_agent.mapping.landscape import generate_landscape
@@ -210,15 +215,35 @@ async def parse_node(state: ResearchWorkflowState) -> dict:
                 parsed = await asyncio.to_thread(process_paper, paper)
             except Exception as exc:  # noqa: BLE001
                 return paper.paper_id, None, f"parse {paper.paper_id}: {exc}"
+        try:
+            # Chunking must never fail parsing: the whole text still works.
+            chunks = chunk_document(parsed, paper.paper_id)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("chunking failed for %s: %s", paper.paper_id, exc)
+            chunks = []
+        # One budgeted, section-aware digest per paper (abstract -> method ->
+        # results -> conclusion) replaces the old blind 3000-char truncation.
+        digest = build_analysis_digest(chunks)
         return (
             paper.paper_id,
             {
                 "paper_id": paper.paper_id,
                 "title": paper.title,
                 "text": parsed.get("text", ""),
+                # Page-level texts are the only page mapping the parser
+                # produces — dropping them here used to erase every page
+                # number from the rest of the pipeline.
+                "page_texts": parsed.get("page_texts", []),
                 "sections": parsed.get("sections", []),
+                "chunks": chunks,
+                "digest": digest["digest"],
+                "digest_chunk_ids": digest["chunk_ids"],
+                "digest_coverage": digest["coverage"],
                 "page_count": parsed.get("page_count", 0),
                 "ocr_used": parsed.get("ocr_used", False),
+                "pdf_sha256": parsed.get("pdf_sha256"),
+                "extractor_version": parsed.get("extractor_version"),
+                "extracted_at": parsed.get("extracted_at"),
             },
             None,
         )
@@ -246,9 +271,12 @@ async def _extract_one(paper: PaperMetadata, doc: dict) -> tuple[object | None, 
     extractions still get their per-field validation warnings."""
     problems: list[str] = []
     try:
+        # Prefer the budgeted section-aware digest (whole-paper coverage with
+        # page/section/chunk headers); fall back to raw text for documents
+        # produced before digests existed (e.g. older unit fixtures).
         insight = await extract_insights(
             paper,
-            doc.get("text", ""),
+            doc.get("digest") or doc.get("text", ""),
             doc.get("sections", []),
         )
     except Exception as exc:  # noqa: BLE001

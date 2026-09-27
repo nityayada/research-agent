@@ -3,10 +3,138 @@ from __future__ import annotations
 import logging
 import re
 
+from research_agent.config.settings import settings
 from research_agent.llm.client import LLMClient
 from research_agent.models.schemas import Evidence, PaperInsight, PaperMetadata, PaperRole
 
 _log = logging.getLogger(__name__)
+
+# Sections that never help analysis (bibliography, thanks, appendices).
+_DIGEST_EXCLUDED = ("references", "acknowledg", "appendix")
+
+# Keyword tiers for digest selection, checked in order (lower = earlier).
+_DIGEST_TIERS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (0, ("abstract",)),
+    (1, ("introduction",)),
+    (
+        2,
+        (
+            "method",
+            "architect",
+            "model",
+            "approach",
+            "training",
+            "network",
+            "implement",
+            "design",
+        ),
+    ),
+    (
+        3,
+        (
+            "result",
+            "experiment",
+            "evaluat",
+            "ablation",
+            "benchmark",
+            "pars",
+            "comparison",
+        ),
+    ),
+    (
+        4,
+        (
+            "conclusion",
+            "discussion",
+            "limitation",
+            "future",
+            "summary",
+        ),
+    ),
+    (
+        5,
+        (
+            "background",
+            "related",
+            "preliminar",
+            "prior work",
+        ),
+    ),
+)
+
+
+def _digest_tier(section: str | None) -> int:
+    """Priority tier of a section heading (lower = more analysis value)."""
+    name = (section or "").casefold()
+    if any(excluded in name for excluded in _DIGEST_EXCLUDED):
+        return 99
+    for tier, keywords in _DIGEST_TIERS:
+        if any(keyword in name for keyword in keywords):
+            return tier
+    return 2  # preamble / unknown sections read early
+
+
+def build_analysis_digest(chunks: list[dict], budget_chars: int | None = None) -> dict:
+    """Select section-aware chunks up to a character budget for one LLM call.
+
+    Round-robin across sections in tier order, so the digest always covers
+    the whole paper (abstract -> method -> results -> conclusion) instead of
+    only its first 3000 characters. Each chunk is rendered with an explicit
+    [page | section | chunk_id] header so the model can cite real evidence.
+    Returns {"digest", "chunk_ids", "coverage"}; never raises.
+    """
+    try:
+        budget = budget_chars if budget_chars is not None else settings.LLM_ANALYSIS_CHAR_BUDGET
+        usable = [
+            chunk
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            and (chunk.get("text") or "").strip()
+            and _digest_tier(chunk.get("section")) < 99
+        ]
+        by_section: dict[str, list[dict]] = {}
+        for chunk in usable:
+            by_section.setdefault(chunk.get("section") or "preamble", []).append(chunk)
+        ranked = sorted(
+            by_section,
+            key=lambda name: (_digest_tier(name), usable.index(by_section[name][0])),
+        )
+        selected: list[dict] = []
+        used = 0
+        depth = 0
+        while used < budget:
+            progressed = False
+            for name in ranked:
+                section_chunks = by_section[name]
+                if depth < len(section_chunks):
+                    chunk = section_chunks[depth]
+                    # Always take at least one chunk when chunks exist.
+                    if not selected or used + len(chunk["text"]) + 40 <= budget:
+                        selected.append(chunk)
+                        used += len(chunk["text"]) + 40
+                        progressed = True
+            if not progressed:
+                break
+            depth += 1
+        parts = [
+            f"[p.{chunk['page']} | {chunk.get('section') or 'preamble'} | {chunk['chunk_id']}]"
+            f"\n{chunk['text']}"
+            for chunk in selected
+        ]
+        taken = {id(chunk) for chunk in selected}
+        coverage = {
+            name: [sum(1 for c in lst if id(c) in taken), len(lst)]
+            for name, lst in by_section.items()
+        }
+        return {
+            "digest": "\n\n".join(parts),
+            "chunk_ids": [chunk["chunk_id"] for chunk in selected],
+            "coverage": coverage,
+        }
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("build_analysis_digest failed: %s", exc)
+        return {"digest": "", "chunk_ids": [], "coverage": {}}
+
 
 _EXTRACTION_PROMPT = """Given the full text of an academic paper, extract structured research information.
 
@@ -64,7 +192,12 @@ async def extract_insights(
                         "You are an academic research analyst that extracts "
                         "structured information from papers.\n\n"
                         + _EXTRACTION_PROMPT.format(
-                            title=paper.title, paper_text=document_text[:3000]
+                            title=paper.title,
+                            # Section-aware digest (page/section/chunk headers
+                            # included) up to the analysis budget — never the
+                            # old blind 3000-char truncation that cut every
+                            # paper off mid-introduction.
+                            paper_text=document_text[: settings.LLM_ANALYSIS_CHAR_BUDGET],
                         )
                     ),
                 },

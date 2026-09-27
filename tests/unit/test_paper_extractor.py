@@ -8,6 +8,7 @@ from research_agent.extraction.paper_extractor import (
     _extract_year,
     _metadata_insight,
     _sentences,
+    build_analysis_digest,
     validate_insights,
 )
 from research_agent.models.schemas import PaperInsight, PaperMetadata, PaperRole
@@ -137,7 +138,10 @@ def test_metadata_insight_four_plus_sentences_uses_last_two_as_key_idea():
     )
     insight = _metadata_insight(paper)
     assert insight.problem == "Sentence one. Sentence two."
-    assert insight.key_idea == "Sentence four. Sentence five concludes the study with a measurable contribution."
+    assert (
+        insight.key_idea
+        == "Sentence four. Sentence five concludes the study with a measurable contribution."
+    )
 
 
 def test_metadata_insight_short_abstract_has_no_key_idea():
@@ -199,3 +203,90 @@ def test_insight_from_paper_metadata():
     )
     assert insight.paper_id == "1"
     assert insight.year == 2024
+
+
+def _digest_chunk(paper_id, section, page, order, text):
+    return {
+        "chunk_id": f"{paper_id}:p{page}:{order}",
+        "paper_id": paper_id,
+        "text": text,
+        "page": page,
+        "section": section,
+        "order": order,
+        "char_start": 0,
+        "char_end": len(text),
+    }
+
+
+def test_build_analysis_digest_covers_whole_paper_not_just_start():
+    """The digest must reach results/conclusion (the old [:3000] truncation
+    never got past the introduction)."""
+    chunks = [
+        _digest_chunk("p", "Abstract", 1, 0, "abstract words " * 40),
+        _digest_chunk("p", "Introduction", 1, 1, "intro words " * 40),
+        _digest_chunk("p", "Background", 2, 2, "background words " * 40),
+        _digest_chunk("p", "Model Architecture", 3, 3, "architecture words " * 40),
+        _digest_chunk("p", "Experiments", 5, 4, "experiment words " * 40),
+        _digest_chunk("p", "Results", 6, 5, "result words " * 40),
+        _digest_chunk("p", "Conclusion", 7, 6, "conclusion words " * 40),
+        _digest_chunk("p", "References", 8, 7, "reference words " * 40),
+    ]
+    digest = build_analysis_digest(chunks, budget_chars=4000)
+    text = digest["digest"]
+    assert "architecture words" in text
+    assert "result words" in text
+    assert "conclusion words" in text
+    assert "reference words" not in text  # bibliography excluded
+    assert len(text) <= 4000 + 500  # budget + one chunk of slack
+    assert digest["coverage"]["Results"] == [1, 1]
+    assert "References" not in digest["coverage"]
+
+
+def test_build_analysis_digest_headers_cite_page_section_chunk():
+    chunks = [_digest_chunk("1706.03762", "Results", 6, 4, "BLEU improved. " * 20)]
+    digest = build_analysis_digest(chunks)
+    assert "[p.6 | Results | 1706.03762:p6:4]" in digest["digest"]
+    assert digest["chunk_ids"] == ["1706.03762:p6:4"]
+
+
+def test_build_analysis_digest_empty_is_safe():
+    assert build_analysis_digest([]) == {"digest": "", "chunk_ids": [], "coverage": {}}
+    assert build_analysis_digest([{"no": "text"}])["digest"] == ""
+
+
+@pytest.mark.asyncio
+async def test_extract_insights_sends_budgeted_text_not_3000_chars():
+    """The prompt must carry far more than the old 3000-char truncation."""
+    paper = PaperMetadata(paper_id="1", title="T", published_date="2024-01-15")
+    long_text = "content words " * 1500  # ~21000 chars
+    seen: list[str] = []
+
+    async def fake_complete_json(**kwargs):
+        seen.append(kwargs["messages"][0]["content"])
+        return {
+            "problem": "p",
+            "research_question": "q",
+            "key_idea": "k",
+            "method": "m",
+            "architecture": "a",
+            "datasets": [],
+            "baselines": [],
+            "metrics": [],
+            "results": [],
+            "main_contribution": [],
+            "limitations": [],
+            "assumptions": [],
+            "research_area": [],
+            "related_concepts": [],
+            "paper_role": "application",
+            "evidence": [],
+        }
+
+    mock_client = AsyncMock()
+    mock_client.complete_json = fake_complete_json
+    with patch("research_agent.extraction.paper_extractor.LLMClient", return_value=mock_client):
+        from research_agent.extraction.paper_extractor import extract_insights
+
+        await extract_insights(paper, long_text)
+    assert len(seen) == 1
+    assert len(seen[0]) > 10000

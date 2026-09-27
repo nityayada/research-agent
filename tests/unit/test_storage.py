@@ -6,7 +6,12 @@ from unittest.mock import patch
 
 import pytest
 
-from research_agent.storage.db import Base, init_db
+from research_agent.storage.db import (
+    ANALYSIS_PROMPT_VERSION,
+    ANALYSIS_SCHEMA_VERSION,
+    Base,
+    init_db,
+)
 
 
 @pytest.fixture
@@ -29,4 +34,154 @@ def test_init_db_creates_tables(tmp_db):
     # If we got here, tables exist
     from research_agent.storage.db import Base
 
-    assert Base.metadata.tables.keys() >= {"runs", "papers", "paper_insights"}
+    assert Base.metadata.tables.keys() >= {
+        "runs",
+        "papers",
+        "paper_insights",
+        "paper_chunks",
+        "llm_call_log",
+    }
+
+
+def _parsed_record() -> dict:
+    return {
+        "text": "abstract words. intro words. " * 50,
+        "page_texts": ["abstract words. intro words. " * 50],
+        "sections": [
+            {
+                "title": "Introduction",
+                "number": "1",
+                "level": 1,
+                "content": "intro words.",
+                "page": 1,
+                "char_start": 0,
+                "char_end": 12,
+            }
+        ],
+        "page_count": 1,
+        "ocr_used": False,
+        "pdf_sha256": "abc123",
+        "extractor_version": "2",
+        "extracted_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+def _chunks() -> list[dict]:
+    return [
+        {
+            "chunk_id": "p:p1:0",
+            "paper_id": "p",
+            "text": "abstract words.",
+            "page": 1,
+            "section": "Abstract",
+            "order": 0,
+            "char_start": 0,
+            "char_end": 15,
+        },
+        {
+            "chunk_id": "p:p1:1",
+            "paper_id": "p",
+            "text": "intro words.",
+            "page": 1,
+            "section": "Introduction",
+            "order": 1,
+            "char_start": 16,
+            "char_end": 28,
+        },
+    ]
+
+
+def test_save_and_load_extraction_roundtrip(tmp_db):
+    from research_agent.storage.db import load_extraction, save_extraction, session_scope
+
+    with session_scope() as session:
+        save_extraction(session, "p", "Title", _parsed_record(), _chunks(), "2")
+    with session_scope() as session:
+        loaded = load_extraction(session, "p", "2")
+    assert loaded is not None
+    assert loaded["text"] == _parsed_record()["text"]
+    assert loaded["page_texts"] == _parsed_record()["page_texts"]
+    assert loaded["sections"] == _parsed_record()["sections"]
+    assert [c["chunk_id"] for c in loaded["chunks"]] == ["p:p1:0", "p:p1:1"]
+    assert loaded["chunks"][1]["section"] == "Introduction"
+    assert loaded["pdf_sha256"] == "abc123"
+    assert loaded["extractor_version"] == "2"
+
+
+def test_load_extraction_rejects_stale_version(tmp_db):
+    from research_agent.storage.db import load_extraction, save_extraction, session_scope
+
+    with session_scope() as session:
+        save_extraction(session, "p", "Title", _parsed_record(), _chunks(), "1")
+    with session_scope() as session:
+        assert load_extraction(session, "p", "2") is None
+
+
+def test_load_extraction_miss_returns_none(tmp_db):
+    from research_agent.storage.db import load_extraction, session_scope
+
+    with session_scope() as session:
+        assert load_extraction(session, "nope", "2") is None
+
+
+def test_save_extraction_replaces_chunks_on_reparse(tmp_db):
+    from research_agent.storage.db import load_extraction, save_extraction, session_scope
+
+    with session_scope() as session:
+        save_extraction(session, "p", "Title", _parsed_record(), _chunks(), "2")
+    with session_scope() as session:
+        save_extraction(session, "p", "Title", _parsed_record(), _chunks()[:1], "2")
+    with session_scope() as session:
+        loaded = load_extraction(session, "p", "2")
+    assert loaded is not None
+    assert [c["chunk_id"] for c in loaded["chunks"]] == ["p:p1:0"]
+
+
+def test_import_parsed_json_migrates_legacy_record(tmp_db):
+    """A data/parsed/*.json record (even with old-shape sections) imports
+    without a re-download and computes fresh chunks from the stored text."""
+    from research_agent.storage.db import import_parsed_json, load_extraction, session_scope
+
+    legacy = {
+        "text": "word " * 600,
+        "page_texts": ["word " * 600],
+        "sections": [{"title": "A", "content": "...", "page": 1}],
+        "page_count": 1,
+    }
+    with session_scope() as session:
+        assert import_parsed_json(session, "legacy-1", "Legacy", legacy, "2") is True
+    with session_scope() as session:
+        loaded = load_extraction(session, "legacy-1", "2")
+    assert loaded is not None
+    assert len(loaded["chunks"]) >= 2
+    assert import_parsed_json(session, "bad", "Bad", {"no": "text"}, "2") is False
+
+
+def test_log_llm_call_appends_observability_row(tmp_db):
+    from research_agent.storage.db import (
+        LLMCallLogModel,
+        log_llm_call,
+        session_scope,
+    )
+
+    with session_scope() as session:
+        log_llm_call(
+            session,
+            stage="extract",
+            status="failed",
+            paper_id="p",
+            provider="groq",
+            model="openai/gpt-oss-120b",
+            failure_category="quota_exhausted",
+            attempts=2,
+        )
+    with session_scope() as session:
+        rows = session.query(LLMCallLogModel).filter_by(paper_id="p").all()
+        assert len(rows) == 1
+        assert rows[0].failure_category == "quota_exhausted"
+        assert rows[0].attempts == 2
+
+
+def test_analysis_version_constants_exist():
+    assert ANALYSIS_SCHEMA_VERSION == "1"
+    assert ANALYSIS_PROMPT_VERSION == "1"

@@ -353,6 +353,44 @@ async def test_parse_node_isolates_single_paper_failure():
 
 
 @pytest.mark.asyncio
+async def test_parse_node_keeps_pages_and_chunks():
+    """Page texts and section chunks must survive into the workflow document
+    — dropping page_texts used to erase every page number downstream."""
+    paper = make_paper("1706.03762")
+    body = "word " * 400
+
+    def fake_process(_paper: PaperMetadata) -> dict:
+        return {
+            "text": body + "\n",
+            "page_texts": [body],
+            "sections": [
+                {
+                    "title": "Introduction",
+                    "number": "1",
+                    "level": 1,
+                    "content": body,
+                    "page": 1,
+                    "char_start": 0,
+                    "char_end": len("Introduction"),
+                }
+            ],
+            "page_count": 1,
+            "pdf_sha256": "abc",
+            "extractor_version": "2",
+            "extracted_at": "2026-01-01T00:00:00",
+        }
+
+    with patch.object(nodes, "process_paper", side_effect=fake_process):
+        out = await nodes.parse_node({**initial_state("RAG"), "selected_papers": [paper]})
+    (doc,) = out["documents"]
+    assert doc["page_texts"] == [body]
+    assert doc["pdf_sha256"] == "abc"
+    assert len(doc["chunks"]) >= 2
+    assert doc["chunks"][0]["section"] == "Introduction"
+    assert doc["chunks"][0]["page"] == 1
+
+
+@pytest.mark.asyncio
 async def test_map_timeline_path_landscape_nodes():
     insights = [make_insight("1")]
     themes = [ResearchTheme(theme="T", papers=["1"])]
