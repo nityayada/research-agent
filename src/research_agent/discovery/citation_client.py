@@ -42,8 +42,11 @@ def _arxiv_key_from_response(entry: dict) -> str | None:
 async def enrich_citations(
     paper_ids: list[str],
     client: httpx.AsyncClient | None = None,
+    errors: list[str] | None = None,
 ) -> dict[str, int]:
-    """Map lowercase arXiv IDs -> citation counts. Never raises."""
+    """Map lowercase arXiv IDs -> citation counts. Never raises; on failure
+    appends the reason to `errors` (when given) so the pipeline can say why
+    instead of silently ranking with cited_count=0."""
     ids = [pid for pid in paper_ids if pid and pid.strip()]
     ids = list(dict.fromkeys(pid.strip().lower() for pid in ids))
     if not ids:
@@ -78,7 +81,10 @@ async def enrich_citations(
     try:
         await asyncio.gather(*(_lookup(batch) for batch in _chunks(ids, _MAX_IDS_PER_REQUEST)))
     except Exception as exc:  # noqa: BLE001
-        _log.warning("Semantic Scholar citation enrichment failed: %s", exc)
+        reason = f"Semantic Scholar citation enrichment failed: {type(exc).__name__}: {exc}"
+        _log.warning(reason)
+        if errors is not None:
+            errors.append(reason)
         return {}
     finally:
         if own_client:

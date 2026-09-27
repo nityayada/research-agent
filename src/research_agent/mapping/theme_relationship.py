@@ -33,7 +33,11 @@ Return a JSON array of relationship objects."""
 
 async def detect_themes(
     insights: list[PaperInsight],
+    errors: list[str] | None = None,
 ) -> list[ResearchTheme]:
+    """Detect themes; on LLM failure returns the deterministic fallback AND
+    appends the reason to `errors` (when given) so the pipeline can say why
+    instead of silently rendering a "general" theme."""
     client = LLMClient()
 
     papers_json = [
@@ -51,15 +55,17 @@ async def detect_themes(
 
     try:
         result = await client.complete_json(
+            # Single user message (persona merged in): gpt-oss-class
+            # models are instructed to avoid system prompts on Groq.
             messages=[
                 {
-                    "role": "system",
-                    "content": "You are an academic research analyst that identifies research themes across papers.",
-                },
-                {
                     "role": "user",
-                    "content": _THEME_PROMPT.format(
-                        papers_json=__import__("json").dumps(papers_json, indent=2)
+                    "content": (
+                        "You are an academic research analyst that identifies "
+                        "research themes across papers.\n\n"
+                        + _THEME_PROMPT.format(
+                            papers_json=__import__("json").dumps(papers_json, indent=2)
+                        )
                     ),
                 },
             ],
@@ -77,7 +83,7 @@ async def detect_themes(
                 },
             },
             max_tokens=4096,
-            temperature=0.3,
+            temperature=0.5,
             retries=3,
         )
 
@@ -91,7 +97,9 @@ async def detect_themes(
             for t in result
         ]
         return themes if themes else _fallback_themes(insights)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if errors is not None:
+            errors.append(f"{type(exc).__name__}: {exc}")
         return _fallback_themes(insights)
 
 
@@ -136,6 +144,7 @@ def _fallback_themes(insights: list[PaperInsight]) -> list[ResearchTheme]:
 
 async def detect_relationships(
     insights: list[PaperInsight],
+    errors: list[str] | None = None,
 ) -> list[Relationship]:
     client = LLMClient()
 
@@ -154,15 +163,17 @@ async def detect_relationships(
 
     try:
         result = await client.complete_json(
+            # Single user message (persona merged in): gpt-oss-class
+            # models are instructed to avoid system prompts on Groq.
             messages=[
                 {
-                    "role": "system",
-                    "content": "You are an academic research analyst that identifies relationships between papers.",
-                },
-                {
                     "role": "user",
-                    "content": _RELATIONSHIP_PROMPT.format(
-                        papers_json=__import__("json").dumps(papers_json, indent=2)
+                    "content": (
+                        "You are an academic research analyst that identifies "
+                        "relationships between papers.\n\n"
+                        + _RELATIONSHIP_PROMPT.format(
+                            papers_json=__import__("json").dumps(papers_json, indent=2)
+                        )
                     ),
                 },
             ],
@@ -193,7 +204,7 @@ async def detect_relationships(
                 },
             },
             max_tokens=4096,
-            temperature=0.2,
+            temperature=0.5,
             retries=3,
         )
 
@@ -209,7 +220,9 @@ async def detect_relationships(
             )
             for r in result
         ]
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if errors is not None:
+            errors.append(f"{type(exc).__name__}: {exc}")
         return _fallback_relationships(insights)
 
 

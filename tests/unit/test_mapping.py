@@ -95,9 +95,12 @@ async def test_detect_themes_fallback():
     mock_client.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
 
     with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
-        themes = await detect_themes(insights)
+        errors: list[str] = []
+        themes = await detect_themes(insights, errors=errors)
 
     assert len(themes) >= 1
+    # The fallback must carry the reason, not fail silently.
+    assert any("LLM failed" in e for e in errors)
 
 
 @pytest.mark.asyncio
@@ -158,9 +161,11 @@ async def test_detect_relationships_fallback():
     mock_client.complete_json = AsyncMock(side_effect=Exception("LLM failed"))
 
     with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
-        rels = await detect_relationships(insights)
+        errors: list[str] = []
+        rels = await detect_relationships(insights, errors=errors)
 
     assert len(rels) >= 1
+    assert any("LLM failed" in e for e in errors)
 
 
 @pytest.mark.asyncio

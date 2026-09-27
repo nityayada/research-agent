@@ -19,7 +19,14 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "groq"
     LLM_BASE_URL: str | None = None
     LLM_API_KEY: str | None = None
-    LLM_MODEL: str = "llama-3.3-70b-versatile"
+    # Groq retired llama-3.3-70b-versatile on 2026-08-16 (free/developer
+    # tier); keep the default pointed at a live model. gpt-oss-120b supports
+    # JSON Schema/Object structured output modes.
+    LLM_MODEL: str = "openai/gpt-oss-120b"
+    # Reasoning effort for models that support it (gpt-oss: low/medium/high).
+    # "low" keeps output-token burn (and quota pressure) minimal; reasoning
+    # content is not needed for extraction/classification calls.
+    LLM_REASONING_EFFORT: str = "low"
 
     # Embeddings
     EMBED_MODEL: str = "all-MiniLM-L6-v2"

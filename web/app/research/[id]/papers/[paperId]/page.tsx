@@ -55,6 +55,7 @@ export default function PaperDetailPage() {
   const [topic, setTopic] = useState<string | null>(null);
   const [insight, setInsight] = useState<PaperInsight | null>(null);
   const [paper, setPaper] = useState<PaperRecord | null>(null);
+  const [llmError, setLlmError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -65,6 +66,8 @@ export default function PaperDetailPage() {
         const s = await getStatus(id);
         if (cancelled) return;
         setTopic(s.topic);
+        const metaErr = s.run_metadata?.llm_error;
+        if (typeof metaErr === "string" && metaErr) setLlmError(metaErr);
         if (s.status !== "completed") {
           setError(`Run is ${s.status}; wait for it to finish first.`);
           return;
@@ -172,8 +175,15 @@ export default function PaperDetailPage() {
           className="rounded-lg border border-app-warn/40 bg-app-warn-soft p-4 text-sm leading-relaxed text-app-ink"
         >
           <span className="mr-1 font-semibold text-app-warn">Metadata-only summary.</span>
-          Full-text analysis wasn&apos;t available for this paper (LLM quota
-          exhausted or a parse issue), so this page is derived from its abstract.
+          Full-text analysis wasn&apos;t available for this paper
+          {llmError ? (
+            <>
+              {" "}({llmError})
+            </>
+          ) : (
+            " (LLM quota exhausted or a parse issue)"
+          )}
+          , so this page is derived from its abstract.
           {paper?.is_canonical && (
             <> It is a milestone paper that was guaranteed a slot.</>
           )}

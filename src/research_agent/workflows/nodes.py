@@ -11,7 +11,7 @@ from research_agent.discovery.dedup import deduplicate
 from research_agent.discovery.query_expansion import expand_queries
 from research_agent.extraction.paper_extractor import extract_insights, validate_insights
 from research_agent.extraction.pdf_processor import process_paper
-from research_agent.llm.client import is_llm_degraded
+from research_agent.llm.client import is_llm_degraded, last_llm_error
 from research_agent.mapping.landscape import generate_landscape
 from research_agent.mapping.reading_path import generate_reading_path
 from research_agent.mapping.theme_relationship import detect_relationships, detect_themes
@@ -32,16 +32,20 @@ def _errors(state: ResearchWorkflowState) -> list[str]:
 
 async def expand_queries_node(state: ResearchWorkflowState) -> dict:
     topic = state.get("topic", "")
+    errors = _errors(state)
     try:
         expanded = await expand_queries(topic)
         queries = expanded.get("queries", [])
         canonical_titles = expanded.get("canonical_titles", [])
+        reason = expanded.get("error")
+        if reason:
+            # The fallback path (no key, LLM error, empty result) must say
+            # why — an unexplained rule-based expansion hid a dead model.
+            errors = [*errors, f"expand_queries: {reason}"]
     except Exception as exc:  # noqa: BLE001
         queries = []
         canonical_titles = []
-        errors = [*_errors(state), f"expand_queries: {exc}"]
-    else:
-        errors = _errors(state)
+        errors = [*errors, f"expand_queries: {exc}"]
     # The exact user topic is always searched (an acronym like "RAG" must
     # still match), and near-identical queries are collapsed so one weak
     # expansion can't starve discovery of unique candidates.
@@ -122,10 +126,12 @@ async def discover_node(state: ResearchWorkflowState) -> dict:
 async def citations_node(state: ResearchWorkflowState) -> dict:
     """Attach OpenAlex citation counts to candidates (optional, never fatal)."""
     candidates = state.get("candidate_papers", [])
+    cit_errors: list[str] = []
     try:
-        counts = await enrich_citations([p.paper_id for p in candidates])
+        counts = await enrich_citations([p.paper_id for p in candidates], errors=cit_errors)
     except Exception as exc:  # noqa: BLE001
         counts = {}
+        cit_errors.append(f"citations: {type(exc).__name__}: {exc}")
         _log.warning("citations_node: %s", exc)
     for paper in candidates:
         count = counts.get(paper.paper_id.lower())
@@ -133,7 +139,11 @@ async def citations_node(state: ResearchWorkflowState) -> dict:
             paper.citation_count = count
     meta = dict(state.get("run_metadata", {}))
     meta.update({"cited_count": len(counts)})
-    return {"candidate_papers": candidates, "run_metadata": meta}
+    out: dict = {"candidate_papers": candidates, "run_metadata": meta}
+    # A silent cited_count=0 hid a throttled Semantic Scholar; say why.
+    if cit_errors:
+        out["errors"] = [*_errors(state), *cit_errors]
+    return out
 
 
 def _enforce_cap(papers: list[PaperMetadata], cap: int) -> list[PaperMetadata]:
@@ -244,7 +254,15 @@ async def _extract_one(paper: PaperMetadata, doc: dict) -> tuple[object | None, 
     except Exception as exc:  # noqa: BLE001
         return None, [f"extract {paper.paper_id}: {exc}"]
     if getattr(insight, "is_metadata_only", False):
-        note = "LLM quota exhausted" if is_llm_degraded() else "extraction failed"
+        # Report the actual LLM failure (retired model, bad key, quota...)
+        # instead of the old generic "extraction failed" guess.
+        detail = last_llm_error()
+        if detail:
+            note = detail if len(detail) <= 240 else detail[:237] + "..."
+        elif is_llm_degraded():
+            note = "LLM quota exhausted"
+        else:
+            note = "extraction failed"
         problems.append(
             f"extract {paper.paper_id}: {note}; metadata summary used (no full-text analysis)"
         )
@@ -424,11 +442,22 @@ async def select_node(state: ResearchWorkflowState) -> dict:
 async def map_node(state: ResearchWorkflowState) -> dict:
     insights = state.get("paper_insights", [])
     try:
+        theme_errors: list[str] = []
+        rel_errors: list[str] = []
         themes, relationships = await asyncio.gather(
-            detect_themes(insights),
-            detect_relationships(insights),
+            detect_themes(insights, errors=theme_errors),
+            detect_relationships(insights, errors=rel_errors),
         )
-        return {"themes": themes, "relationships": relationships}
+        out: dict = {"themes": themes, "relationships": relationships}
+        # A silent fallback here rendered theme "general" + 0 relationships;
+        # record why so the UI shows the cause, not the symptom.
+        errs = [
+            *[f"map/themes: {e}" for e in theme_errors],
+            *[f"map/relationships: {e}" for e in rel_errors],
+        ]
+        if errs:
+            out["errors"] = [*_errors(state), *errs]
+        return out
     except Exception as exc:  # noqa: BLE001
         return {"errors": [*_errors(state), f"map: {exc}"]}
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import logging
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -10,9 +11,16 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from research_agent.llm.client import is_llm_degraded, reset_llm_availability
+from research_agent.llm.client import (
+    check_llm_health,
+    is_llm_degraded,
+    last_llm_error,
+    reset_llm_availability,
+)
 from research_agent.workflows.graph import build_graph
 from research_agent.workflows.state import initial_state
+
+_log = logging.getLogger(__name__)
 
 # Node -> (stage label, progress) so the UI can show where a long run is.
 _NODE_PROGRESS: dict[str, tuple[str, float]] = {
@@ -99,6 +107,16 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         try:
+            # One cheap GET /models at startup catches a retired model id or
+            # bad key before a run burns dozens of failed calls discovering it.
+            # Non-fatal: the backend must still boot when offline.
+            try:
+                ok, detail = await check_llm_health()
+            except Exception as exc:  # noqa: BLE001
+                ok, detail = False, f"health check crashed: {exc}"
+            app.state.llm_health = {"ok": ok, "detail": detail}
+            if not ok:
+                _log.warning("LLM health check failed at startup: %s", detail)
             yield
         finally:
             executor.shutdown(wait=False)
@@ -106,6 +124,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Research Agent API", version="0.1.0", lifespan=lifespan)
     app.state.jobs = jobs
     app.state.executor = executor
+    app.state.llm_health = {"ok": None, "detail": "not checked yet"}
 
     def _run_job_thread(research_id: str, topic: str) -> None:
         # Each worker thread runs the graph in its own fresh loop; the heavy
@@ -143,6 +162,9 @@ def create_app() -> FastAPI:
             with jobs_lock:
                 meta = dict(final.get("run_metadata", {}))
                 meta["llm_degraded"] = is_llm_degraded()
+                # The actual LLM failure reason (if any) so paper pages can
+                # name the cause instead of guessing "quota or parse issue".
+                meta["llm_error"] = last_llm_error()
                 job["result"] = final
                 job["errors"] = list(final.get("errors", []))
                 job["run_metadata"] = meta
@@ -175,12 +197,17 @@ def create_app() -> FastAPI:
         # run still completes with metadata-only summaries) rather than have the
         # user wonder why every paper page is near-empty.
         pre_warning: str | None = None
+        health = getattr(app.state, "llm_health", None) or {}
         if is_llm_degraded():
             pre_warning = (
                 "LLM quota is currently exhausted. This run will still proceed, "
                 "but papers may show metadata-only summaries until the quota "
                 "resets (full-text analysis needs the LLM)."
             )
+        elif health.get("ok") is False:
+            # Startup preflight already proved the model/key is unusable —
+            # say so now instead of after a full wasted run.
+            pre_warning = f"LLM looks unavailable: {health.get('detail')}"
         research_id = str(uuid.uuid4())
         with jobs_lock:
             jobs[research_id] = {
@@ -238,6 +265,19 @@ def create_app() -> FastAPI:
         papers = job["result"].get("selected_papers", [])
         return {"papers": [_dump_paper(p) for p in papers]}
 
+    @app.get("/health")
+    async def health() -> dict:
+        """Liveness + cached LLM preflight result (checked once at startup).
+        Lets the UI/operator see a retired model or bad key without running
+        a full pipeline first."""
+        cached = getattr(app.state, "llm_health", None) or {}
+        return {
+            "status": "ok",
+            "llm_degraded": is_llm_degraded(),
+            "llm_error": last_llm_error(),
+            "llm_health": cached,
+        }
+
     @app.get("/research/{research_id}/insights")
     async def get_insights(research_id: str) -> dict:
         job = _get_job(research_id)
@@ -246,12 +286,8 @@ def create_app() -> FastAPI:
                 status_code=409, detail=f"job not completed (status={job['status']})"
             )
         insights = job["result"].get("paper_insights", [])
-        papers_by_id = {
-            p.paper_id: p for p in job["result"].get("selected_papers", [])
-        }
-        return {
-            "insights": [_dump_insight(i, papers_by_id.get(i.paper_id)) for i in insights]
-        }
+        papers_by_id = {p.paper_id: p for p in job["result"].get("selected_papers", [])}
+        return {"insights": [_dump_insight(i, papers_by_id.get(i.paper_id)) for i in insights]}
 
     return app
 

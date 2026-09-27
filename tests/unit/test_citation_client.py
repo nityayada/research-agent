@@ -88,10 +88,13 @@ async def test_enrich_citations_failure_returns_empty():
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        counts = await enrich_citations(["1706.03762"], client=client)
+        errors: list[str] = []
+        counts = await enrich_citations(["1706.03762"], client=client, errors=errors)
     finally:
         await client.aclose()
     assert counts == {}
+    # cited_count=0 must come with a reason, not silence.
+    assert any("boom" in e for e in errors)
 
 
 @pytest.mark.asyncio

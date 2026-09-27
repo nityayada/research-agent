@@ -55,15 +55,17 @@ async def extract_insights(
 
     try:
         result = await client.complete_json(
+            # Single user message (persona merged in): gpt-oss-class models
+            # are instructed to avoid system prompts on Groq.
             messages=[
                 {
-                    "role": "system",
-                    "content": "You are an academic research analyst that extracts structured information from papers.",
-                },
-                {
                     "role": "user",
-                    "content": _EXTRACTION_PROMPT.format(
-                        title=paper.title, paper_text=document_text[:3000]
+                    "content": (
+                        "You are an academic research analyst that extracts "
+                        "structured information from papers.\n\n"
+                        + _EXTRACTION_PROMPT.format(
+                            title=paper.title, paper_text=document_text[:3000]
+                        )
                     ),
                 },
             ],
@@ -129,7 +131,7 @@ async def extract_insights(
                 ],
             },
             max_tokens=2048,
-            temperature=0.2,
+            temperature=0.5,
             retries=3,
         )
 

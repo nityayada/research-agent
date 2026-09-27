@@ -425,3 +425,80 @@ async def test_run_research_end_to_end_mocked():
 
 def test_build_graph_compiles():
     assert build_graph() is not None
+
+
+@pytest.mark.asyncio
+async def test_expand_queries_node_records_fallback_reason():
+    # A silent rule-based fallback hid a dead LLM model; the reason must
+    # land in the run's errors so the UI (and operator) sees the cause.
+    with patch.object(
+        nodes,
+        "expand_queries",
+        AsyncMock(
+            return_value={
+                "queries": ["Transformer methods"],
+                "canonical_titles": [],
+                "error": "LLMDegradedError: model retired",
+            }
+        ),
+    ):
+        out = await nodes.expand_queries_node(initial_state("Transformer"))
+    assert out["expanded_queries"][0] == "Transformer"
+    assert any("expand_queries: LLMDegradedError: model retired" in e for e in out["errors"])
+
+
+@pytest.mark.asyncio
+async def test_citations_node_records_enrichment_failure():
+    papers = [make_paper("1706.03762")]
+    with patch.object(
+        nodes, "enrich_citations", AsyncMock(side_effect=RuntimeError("s2 throttled"))
+    ):
+        out = await nodes.citations_node({**initial_state("RAG"), "candidate_papers": papers})
+    assert out["run_metadata"]["cited_count"] == 0
+    assert any("s2 throttled" in e for e in out["errors"])
+
+
+@pytest.mark.asyncio
+async def test_map_node_records_mapping_failure_reasons():
+    async def fake_themes(insights, errors=None):
+        if errors is not None:
+            errors.append("LLMDegradedError: model retired")
+        return []
+
+    async def fake_rels(insights, errors=None):
+        if errors is not None:
+            errors.append("LLMDegradedError: model retired")
+        return []
+
+    with (
+        patch.object(nodes, "detect_themes", side_effect=fake_themes),
+        patch.object(nodes, "detect_relationships", side_effect=fake_rels),
+    ):
+        out = await nodes.map_node({**initial_state("RAG"), "paper_insights": []})
+    assert out["themes"] == []
+    assert any("map/themes: LLMDegradedError" in e for e in out["errors"])
+    assert any("map/relationships: LLMDegradedError" in e for e in out["errors"])
+
+
+@pytest.mark.asyncio
+async def test_extract_node_reports_real_llm_failure_reason():
+    # When extraction degrades for a non-quota reason (retired model, bad
+    # key), the per-paper warning must name it — not "LLM quota exhausted".
+    paper = make_paper("9")
+    meta = make_insight("9")
+    meta.is_metadata_only = True
+    doc = {"paper_id": "9", "text": "t", "sections": []}
+    with (
+        patch.object(nodes, "extract_insights", AsyncMock(return_value=meta)),
+        patch.object(
+            nodes,
+            "last_llm_error",
+            return_value="BadRequestError: model `x` has been decommissioned",
+        ),
+        patch.object(nodes, "is_llm_degraded", return_value=True),
+    ):
+        out = await nodes.extract_node(
+            {**initial_state("RAG"), "selected_papers": [paper], "documents": [doc]}
+        )
+    assert any("decommissioned" in e for e in out["errors"])
+    assert not any("LLM quota exhausted; metadata summary used" in e for e in out["errors"])

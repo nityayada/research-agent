@@ -2,12 +2,24 @@
 
 import asyncio
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from research_agent.api.app import create_app
 from research_agent.models.schemas import PaperInsight, PaperMetadata, PaperRole
+
+
+@pytest.fixture(autouse=True)
+def _mock_llm_healthcheck():
+    # The startup lifespan runs check_llm_health (a provider network call).
+    # Tests must stay hermetic: default to a healthy provider.
+    with patch(
+        "research_agent.api.app.check_llm_health",
+        AsyncMock(return_value=(True, "test provider ok")),
+    ):
+        yield
 
 
 class _FakeGraph:
@@ -245,6 +257,35 @@ def test_submit_with_healthy_quota_has_no_warning():
         resp = client.post("/research", json={"topic": "RAG"})
         assert resp.status_code == 202
         assert resp.json()["warning"] is None
+
+
+def test_health_endpoint_reports_llm_status():
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["llm_degraded"] is False
+        assert body["llm_health"]["ok"] is True
+
+
+def test_submit_warns_when_preflight_found_llm_unavailable():
+    # A failed startup preflight (retired model, bad key) must warn up front
+    # instead of after a full wasted run.
+    app = create_app()
+    with (
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(hang=True)),
+        TestClient(app) as client,
+    ):
+        app.state.llm_health = {
+            "ok": False,
+            "detail": "model llama-3.3-70b-versatile is NOT served by the provider",
+        }
+        resp = client.post("/research", json={"topic": "RAG"})
+        assert resp.status_code == 202
+        assert "LLM looks unavailable" in resp.json()["warning"]
+        assert "NOT served" in resp.json()["warning"]
 
 
 def test_landscape_before_completion_returns_409():

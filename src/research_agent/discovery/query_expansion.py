@@ -44,23 +44,33 @@ def rule_based_expansion(topic: str, n: int = 4) -> list[str]:
     return queries[:n]
 
 
-def _fallback(topic: str, n: int) -> dict:
-    return {"queries": rule_based_expansion(topic, n), "canonical_titles": []}
+def _fallback(topic: str, n: int, error: str | None = None) -> dict:
+    # The "error" key is how the pipeline learns *why* it fell back: an
+    # empty canonical_titles list without a reason hid a dead LLM model.
+    return {"queries": rule_based_expansion(topic, n), "canonical_titles": [], "error": error}
 
 
 async def expand_queries(topic: str, n: int = 6) -> dict:
     if not settings.LLM_API_KEY:
-        return _fallback(topic, n)
+        return _fallback(
+            topic,
+            n,
+            "no LLM_API_KEY configured; used rule-based queries (no canonical titles)",
+        )
 
     client = LLMClient()
     try:
         result = await client.complete_json(
+            # Single user message (persona merged in): gpt-oss-class models
+            # are instructed to avoid system prompts on Groq.
             messages=[
                 {
-                    "role": "system",
-                    "content": "You are an academic research assistant that generates search queries.",
+                    "role": "user",
+                    "content": (
+                        "You are an academic research assistant that generates search queries.\n\n"
+                        + _EXPANSION_PROMPT.format(topic=topic, n=n)
+                    ),
                 },
-                {"role": "user", "content": _EXPANSION_PROMPT.format(topic=topic, n=n)},
             ],
             response_schema={
                 "type": "object",
@@ -76,11 +86,12 @@ async def expand_queries(topic: str, n: int = 6) -> dict:
         )
         queries = result.get("queries", [])
         if not queries:
-            return _fallback(topic, n)
+            return _fallback(topic, n, "LLM returned no queries")
         canonical = [str(q).strip() for q in result.get("canonical_titles", []) if str(q).strip()]
         return {
             "queries": [str(q).strip() for q in queries if str(q).strip()][:n],
             "canonical_titles": canonical[:3],
+            "error": None,
         }
-    except Exception:  # noqa: BLE001
-        return _fallback(topic, n)
+    except Exception as exc:  # noqa: BLE001
+        return _fallback(topic, n, f"{type(exc).__name__}: {exc}")
