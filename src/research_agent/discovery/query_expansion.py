@@ -9,12 +9,20 @@ Rules:
 - Each query should be a concise phrase or sentence, not the original topic itself.
 - Queries should cover different angles: methods, applications, problem statements, survey terms.
 - Do NOT drift too far from the original topic.
-- Output only a JSON array of strings.
+
+Also list up to 3 EXACT titles of the most-cited / canonical founding papers for this
+topic that MUST be included. For a topic naming a concrete architecture, method, or
+technique, this is the paper that introduced or benchmarked it (e.g. for the topic
+"Transformer" this includes "Attention Is All You Need"). Return titles verbatim.
 
 Original topic:
 "{topic}"
 
-Generate {n} related queries."""
+Return a JSON object:
+{{
+  "queries": ["...", "{n} related queries..."],
+  "canonical_titles": ["...", "up to 3 exact paper titles..."]
+}}"""
 
 _RULE_BASED_SUFFIXES = [
     " methods",
@@ -36,9 +44,13 @@ def rule_based_expansion(topic: str, n: int = 4) -> list[str]:
     return queries[:n]
 
 
-async def expand_queries(topic: str, n: int = 6) -> list[str]:
+def _fallback(topic: str, n: int) -> dict:
+    return {"queries": rule_based_expansion(topic, n), "canonical_titles": []}
+
+
+async def expand_queries(topic: str, n: int = 6) -> dict:
     if not settings.LLM_API_KEY:
-        return rule_based_expansion(topic, n)
+        return _fallback(topic, n)
 
     client = LLMClient()
     try:
@@ -52,16 +64,23 @@ async def expand_queries(topic: str, n: int = 6) -> list[str]:
             ],
             response_schema={
                 "type": "object",
-                "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
-                "required": ["queries"],
+                "properties": {
+                    "queries": {"type": "array", "items": {"type": "string"}},
+                    "canonical_titles": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["queries", "canonical_titles"],
             },
-            max_tokens=512,
+            max_tokens=768,
             temperature=0.5,
             retries=2,
         )
         queries = result.get("queries", [])
         if not queries:
-            return rule_based_expansion(topic, n)
-        return [str(q).strip() for q in queries if str(q).strip()][:n]
+            return _fallback(topic, n)
+        canonical = [str(q).strip() for q in result.get("canonical_titles", []) if str(q).strip()]
+        return {
+            "queries": [str(q).strip() for q in queries if str(q).strip()][:n],
+            "canonical_titles": canonical[:3],
+        }
     except Exception:  # noqa: BLE001
-        return rule_based_expansion(topic, n)
+        return _fallback(topic, n)

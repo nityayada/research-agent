@@ -26,29 +26,29 @@ export default function ProgressStepper({
       );
 
   return (
-    <div className="rounded-lg border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+    <div className="rounded-xl border border-app-border bg-app-surface p-4">
       <div className="mb-2 flex items-center justify-between">
-        <span className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+        <span className="text-sm font-medium text-app-ink">
           Stage: {stage}
         </span>
-        <span className="text-sm text-zinc-500">{Math.round(progress * 100)}%</span>
+        <span className="text-sm text-app-muted">{Math.round(progress * 100)}%</span>
       </div>
-      <div className="h-2 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
+      <div className="h-2 overflow-hidden rounded-full bg-app-border">
         <div
-          className="h-full rounded-full bg-zinc-900 transition-all dark:bg-zinc-50"
+          className="h-full rounded-full bg-app-accent transition-all"
           style={{ width: `${Math.round(progress * 100)}%` }}
         />
       </div>
-      <ol className="mt-3 space-y-1">
+      <ol className="mt-3 grid gap-x-6 gap-y-1 sm:grid-cols-2">
         {PIPELINE_STAGES.map((name, i) => (
           <li
             key={name}
             className={`text-sm ${
               i < activeIndex || done
-                ? "text-zinc-900 dark:text-zinc-100"
+                ? "text-app-ink"
                 : i === activeIndex
-                  ? "font-medium text-zinc-900 dark:text-zinc-100"
-                  : "text-zinc-400 dark:text-zinc-600"
+                  ? "font-medium text-app-accent"
+                  : "text-app-muted"
             }`}
           >
             {i < activeIndex || done ? "✓ " : i === activeIndex ? "→ " : "· "}

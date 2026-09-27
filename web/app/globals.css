@@ -1,26 +1,80 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --app-bg: #f4f1e8;
+  --app-surface: #ffffff;
+  --app-surface-2: #fbfaf4;
+  --app-card: #fffefb;
+  --app-border: #e5dfcc;
+  --app-ink: #292722;
+  --app-heading: #221f1a;
+  --app-muted: #6e6757;
+  --app-accent: #2563eb;
+  --app-accent-strong: #1d4ed8;
+  --app-accent-soft: #e7eefc;
+  --app-glow: rgba(37, 99, 235, 0.12);
+  --app-success: #15803d;
+  --app-warn: #b45309;
+  --app-danger: #b91c1c;
+  --app-danger-soft: #fdecec;
+  --app-warn-soft: #fdf3e0;
+}
+
+.dark {
+  --app-bg: #0b1220;
+  --app-surface: #141e37;
+  --app-surface-2: #1a2649;
+  --app-card: #101a31;
+  --app-border: #263250;
+  --app-ink: #e7eaf2;
+  --app-heading: #f2f5fd;
+  --app-muted: #98a4c2;
+  --app-accent: #60a5fa;
+  --app-accent-strong: #93c5fd;
+  --app-accent-soft: #1b2b50;
+  --app-glow: rgba(96, 165, 250, 0.16);
+  --app-success: #4ade80;
+  --app-warn: #fbbf24;
+  --app-danger: #f87171;
+  --app-danger-soft: #3a1620;
+  --app-warn-soft: #3a2a0e;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-app-bg: var(--app-bg);
+  --color-app-surface: var(--app-surface);
+  --color-app-surface-2: var(--app-surface-2);
+  --color-app-card: var(--app-card);
+  --color-app-border: var(--app-border);
+  --color-app-ink: var(--app-ink);
+  --color-app-heading: var(--app-heading);
+  --color-app-muted: var(--app-muted);
+  --color-app-accent: var(--app-accent);
+  --color-app-accent-strong: var(--app-accent-strong);
+  --color-app-accent-soft: var(--app-accent-soft);
+  --color-app-success: var(--app-success);
+  --color-app-warn: var(--app-warn);
+  --color-app-danger: var(--app-danger);
+  --color-app-danger-soft: var(--app-danger-soft);
+  --color-app-warn-soft: var(--app-warn-soft);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+@custom-variant dark (&:where(.dark, .dark *));
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--app-bg);
+  color: var(--app-ink);
+  font-family: var(--font-sans), Arial, Helvetica, sans-serif;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+::selection {
+  background-color: var(--app-accent);
+  color: #ffffff;
 }

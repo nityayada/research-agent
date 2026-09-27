@@ -1,6 +1,7 @@
 """Unit tests for arXiv discovery (curl transport + stdlib Atom parsing)."""
 
 from unittest.mock import patch
+from urllib.parse import quote_plus
 
 import pytest
 
@@ -48,7 +49,8 @@ SAMPLE_FEED = """<?xml version='1.0' encoding='UTF-8'?>
 def test_build_query_url():
     url = _build_query_url("RAG", 25)
     assert url.startswith("https://export.arxiv.org/api/query?")
-    assert "search_query=RAG" in url
+    expected = quote_plus('all:"RAG"')
+    assert f"search_query={expected}" in url
     assert "max_results=25" in url
     assert "sortBy=relevance" in url
     assert "start=0" in url
@@ -57,6 +59,26 @@ def test_build_query_url():
 def test_build_query_url_start_offset():
     url = _build_query_url("RAG", 25, start=25)
     assert "start=25" in url
+
+
+def test_build_query_url_with_categories():
+    url = _build_query_url("RAG", 25, categories=["cs.CL", "cs.LG"])
+    expected = quote_plus('all:"RAG" AND (cat:cs.CL OR cat:cs.LG)')
+    assert f"search_query={expected}" in url
+
+
+def test_build_query_url_field_prefixed_verbatim():
+    url = _build_query_url('ti:"Attention Is All You Need"', 10)
+    expected = quote_plus('ti:"Attention Is All You Need"')
+    assert f"search_query={expected}" in url
+
+
+def test_build_query_url_field_prefixed_with_categories():
+    url = _build_query_url(
+        'ti:"Attention Is All You Need"', 10, categories=["cs.CL", "cs.LG"]
+    )
+    expected = quote_plus('ti:"Attention Is All You Need" AND (cat:cs.CL OR cat:cs.LG)')
+    assert f"search_query={expected}" in url
 
 
 def test_parse_feed():
@@ -122,6 +144,28 @@ async def test_search_many_paces_between_queries():
     assert result["errors"] == []
     assert len(sleeps) == 2
     assert all(s > 0 for s in sleeps)
+
+
+@pytest.mark.asyncio
+async def test_no_response_http_zero_retries_then_succeeds():
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with (
+        patch(
+            "research_agent.discovery.arxiv_client._fetch_feed_xml",
+            side_effect=[
+                FeedFetchError("http://x", 0),
+                SAMPLE_FEED,
+            ],
+        ),
+        patch("asyncio.sleep", side_effect=fake_sleep),
+    ):
+        papers = await search_arxiv("RAG", max_results=5)
+    assert len(papers) == 2
+    assert sleeps == [30.0]
 
 
 @pytest.mark.asyncio

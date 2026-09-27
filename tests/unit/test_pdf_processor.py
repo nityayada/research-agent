@@ -10,10 +10,21 @@ from research_agent.extraction.pdf_processor import (
     check_quality,
     download_pdf,
     extract_paper_document,
+    load_parsed_cache,
     parse_pdf,
     process_paper,
+    save_parsed_cache,
 )
 from research_agent.models.schemas import PaperMetadata
+
+
+@pytest.fixture(autouse=True)
+def _isolated_parsed_cache(tmp_path, monkeypatch):
+    """Point the parsed-text cache at a temp dir so tests never write into the
+    repo's data/parsed (and never leak cached papers between tests)."""
+    from research_agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path / "parsed")
 
 
 @pytest.fixture
@@ -303,6 +314,97 @@ def test_process_paper_leaves_no_pdf_behind():
     # Destination was inside a temp dir, and it is gone after processing.
     assert tempfile.gettempdir() in str(download_dests[0])
     assert not download_dests[0].exists()
+
+
+def test_parsed_cache_roundtrip(tmp_path, monkeypatch):
+    from research_agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path / "parsed")
+    assert load_parsed_cache("1706.03762") is None
+    parsed = {"text": "cached body", "sections": [{"title": "Intro", "content": "...", "page": 1}]}
+    save_parsed_cache("1706.03762", parsed)
+    cached = load_parsed_cache("1706.03762")
+    assert cached == parsed
+
+
+def test_parsed_cache_corrupt_file_returns_none(tmp_path, monkeypatch):
+    from research_agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path / "parsed")
+    cache_dir = tmp_path / "parsed"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "bad.json").write_text("{not json", encoding="utf-8")
+    assert load_parsed_cache("bad") is None
+
+
+@patch("research_agent.extraction.pdf_processor.download_pdf")
+def test_process_paper_reuses_cache_without_download(mock_dl, tmp_path, monkeypatch):
+    from research_agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path / "parsed")
+    paper = PaperMetadata(
+        paper_id="1706.03762",
+        title="Attention Is All You Need",
+        authors=["Author"],
+        abstract="Test abstract.",
+        pdf_url="https://arxiv.org/pdf/1706.03762.pdf",
+    )
+    save_parsed_cache(paper.paper_id, {"text": "cached key-idea text", "cached": False})
+
+    result = process_paper(paper)
+    assert result["text"] == "cached key-idea text"
+    assert result["cached"] is True
+    mock_dl.assert_not_called()
+
+
+@patch("research_agent.extraction.pdf_processor.ocr_fallback")
+def test_process_paper_populates_cache_on_success(mock_ocr, tmp_path, monkeypatch):
+    from research_agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path / "parsed")
+    paper = PaperMetadata(
+        paper_id="2401.00001",
+        title="Test Paper",
+        authors=["Author"],
+        abstract="Test abstract.",
+        pdf_url="https://arxiv.org/pdf/2401.00001.pdf",
+    )
+    good_parse = {
+        "metadata": {"title": "Test Paper"},
+        "text": "x" * 600,
+        "page_texts": ["Page text."],
+        "sections": [
+            {"title": "A", "content": "...", "page": 1},
+            {"title": "B", "content": "...", "page": 1},
+        ],
+        "tables": [],
+        "figures": [],
+        "captions": [],
+        "page_count": 1,
+        "ocr_used": False,
+    }
+    with (
+        patch(
+            "research_agent.extraction.pdf_processor.download_pdf",
+            return_value=Path("/tmp/test.pdf"),
+        ),
+        patch(
+            "research_agent.extraction.pdf_processor.parse_pdf",
+            return_value=good_parse,
+        ),
+        patch("research_agent.extraction.pdf_processor.check_quality") as mock_quality,
+    ):
+        mock_quality.return_value = {"passed": True, "sufficient_text": True, "section_count": 2}
+        first = process_paper(paper)
+    assert first["cached"] is False
+    # Second pass reads from cache (download must not happen again).
+    with patch(
+        "research_agent.extraction.pdf_processor.download_pdf",
+        side_effect=AssertionError("should reuse cache"),
+    ):
+        second = process_paper(paper)
+    assert second["text"] == good_parse["text"]
+    assert second["cached"] is True
 
 
 def test_download_pdf_sends_user_agent(tmp_path):

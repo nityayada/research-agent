@@ -22,7 +22,10 @@ def test_rule_based_expansion_limits():
 
 @pytest.mark.asyncio
 async def test_expand_queries_with_llm():
-    mock_result = {"queries": ["retrieval augmented generation", "knowledge intensive NLP"]}
+    mock_result = {
+        "queries": ["retrieval augmented generation", "knowledge intensive NLP"],
+        "canonical_titles": ["Attention Is All You Need"],
+    }
     mock_client = AsyncMock(spec=LLMClient)
     mock_client.complete_json = AsyncMock(return_value=mock_result)
 
@@ -36,16 +39,18 @@ async def test_expand_queries_with_llm():
             "test-key",
         ),
     ):
-        queries = await expand_queries("RAG", n=4)
-    assert isinstance(queries, list)
+        result = await expand_queries("RAG", n=4)
+    assert result["queries"] == ["retrieval augmented generation", "knowledge intensive NLP"]
+    assert result["canonical_titles"] == ["Attention Is All You Need"]
 
 
 @pytest.mark.asyncio
 async def test_expand_queries_fallback_no_key():
     with patch("research_agent.discovery.query_expansion.settings.LLM_API_KEY", ""):
-        queries = await expand_queries("RAG", n=3)
-    assert len(queries) == 3
-    assert queries[0] == "RAG"
+        result = await expand_queries("RAG", n=3)
+    assert len(result["queries"]) == 3
+    assert result["queries"][0] == "RAG"
+    assert result["canonical_titles"] == []
 
 
 @pytest.mark.asyncio
@@ -62,5 +67,6 @@ async def test_expand_queries_fallback_on_error():
             "test-key",
         ),
     ):
-        queries = await expand_queries("RAG", n=3)
-    assert len(queries) == 3
+        result = await expand_queries("RAG", n=3)
+    assert len(result["queries"]) == 3
+    assert result["canonical_titles"] == []

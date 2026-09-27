@@ -81,7 +81,7 @@ async def detect_themes(
             retries=3,
         )
 
-        return [
+        themes = [
             ResearchTheme(
                 theme=t.get("theme", ""),
                 description=t.get("description", ""),
@@ -90,33 +90,48 @@ async def detect_themes(
             )
             for t in result
         ]
+        return themes if themes else _fallback_themes(insights)
     except Exception:  # noqa: BLE001
         return _fallback_themes(insights)
 
 
 def _fallback_themes(insights: list[PaperInsight]) -> list[ResearchTheme]:
-    themes: dict[str, set] = {}
-    for insight in insights:
-        area = (
-            insight.research_area[0]
-            if insight.research_area
-            else insight.paper_role.value
-            if insight.paper_role
-            else "general"
-        )
-        if area not in themes:
-            themes[area] = set()
-        themes[area].add(insight.paper_id)
+    def group_by(keyf):
+        themes: dict[str, set] = {}
+        for insight in insights:
+            key = keyf(insight)
+            themes.setdefault(key, set()).add(insight.paper_id)
+        return themes
 
-    return [
-        ResearchTheme(
-            theme=theme_name,
-            description=f"Papers related to {theme_name}",
-            papers=list(papers),
-            concepts=[],
-        )
-        for theme_name, papers in themes.items()
-    ]
+    def as_themes(groups) -> list[ResearchTheme]:
+        return [
+            ResearchTheme(
+                theme=name,
+                description=f"Papers related to {name}",
+                papers=sorted(papers),
+                concepts=[],
+            )
+            for name, papers in groups.items()
+            if papers
+        ]
+
+    def by_area(insight: PaperInsight) -> str:
+        if insight.research_area:
+            return insight.research_area[0]
+        if insight.paper_role:
+            return insight.paper_role.value
+        return "general"
+
+    def by_role(insight: PaperInsight) -> str:
+        return insight.paper_role.value if insight.paper_role else "general"
+
+    # Per-paper research areas often yield one-paper buckets (degenerate
+    # "8 themes, 1 paper each"). When *every* paper lands in its own bucket,
+    # coarsen to role-based groups so a fallback landscape stays readable.
+    area_groups = group_by(by_area)
+    if len(area_groups) >= len(insights) and len(area_groups) > 1:
+        return as_themes(group_by(by_role))
+    return as_themes(area_groups)
 
 
 async def detect_relationships(

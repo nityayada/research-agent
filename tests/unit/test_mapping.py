@@ -35,6 +35,18 @@ def test_fallback_themes():
     assert any(t.theme == "NLP" for t in themes)
 
 
+def test_fallback_themes_coarsens_unique_areas_by_role():
+    # Every paper with its own research area produced the degenerate
+    # "8 themes, 1 paper each" landscape; must coarsen to role buckets.
+    areas = ["A", "B", "C", "D", "E", "F"]
+    insights = [
+        make_insight(str(i), [a], "core_method" if i % 2 else "survey") for i, a in enumerate(areas)
+    ]
+    themes = _fallback_themes(insights)
+    assert 1 <= len(themes) <= 2
+    assert all(len(t.papers) >= 2 for t in themes)
+
+
 def test_fallback_relationships():
     insights = [
         make_insight("1", ["RAG"]),
@@ -86,6 +98,23 @@ async def test_detect_themes_fallback():
         themes = await detect_themes(insights)
 
     assert len(themes) >= 1
+
+
+@pytest.mark.asyncio
+async def test_detect_themes_fallback_on_empty_result():
+    insights = [
+        make_insight("1", ["RAG"]),
+        make_insight("2", ["RAG"]),
+    ]
+
+    mock_client = AsyncMock()
+    mock_client.complete_json = AsyncMock(return_value=[])
+
+    with patch("research_agent.mapping.theme_relationship.LLMClient", return_value=mock_client):
+        themes = await detect_themes(insights)
+
+    assert len(themes) >= 1
+    assert all(t.papers for t in themes)
 
 
 @pytest.mark.asyncio

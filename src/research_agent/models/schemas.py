@@ -27,6 +27,8 @@ class PaperMetadata(BaseModel):
     categories: list[str] = Field(default_factory=list)
     arxiv_url: str | None = None
     pdf_url: str | None = None
+    citation_count: int | None = None
+    is_canonical: bool = False
     bm25_score: float | None = None
     semantic_score: float | None = None
     combined_score: float | None = None
@@ -64,6 +66,7 @@ class PaperInsight(BaseModel):
     related_concepts: list[str] = Field(default_factory=list)
     paper_role: PaperRole | None = None
     evidence: list[Evidence] = Field(default_factory=list)
+    is_metadata_only: bool = False
 
 
 class ResearchTheme(BaseModel):

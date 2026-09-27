@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import threading
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from research_agent.llm.client import is_llm_degraded, reset_llm_availability
 from research_agent.workflows.graph import build_graph
 from research_agent.workflows.state import initial_state
 
@@ -15,9 +19,11 @@ _NODE_PROGRESS: dict[str, tuple[str, float]] = {
     "ensure_run_id": ("starting", 0.05),
     "expand_queries": ("expanding queries", 0.1),
     "discover": ("discovering papers", 0.25),
+    "citations": ("scoring citations", 0.32),
     "rank": ("ranking papers", 0.4),
     "parse": ("parsing PDFs", 0.6),
     "extract": ("extracting insights", 0.75),
+    "select": ("selecting final papers", 0.78),
     "map": ("mapping themes", 0.85),
     "timeline": ("building timeline", 0.9),
     "reading_path": ("building reading path", 0.95),
@@ -32,6 +38,14 @@ class TopicRequest(BaseModel):
 class JobCreated(BaseModel):
     research_id: str
     status: str
+    cached: bool = False
+    warning: str | None = None
+
+
+def _normalize_topic(topic: str) -> str:
+    """Case/whitespace-folded topic so "Transformer" and "transformer!" reuse
+    the same in-memory result (in-process cache, per user choice)."""
+    return " ".join(topic.casefold().split()).strip(" " + ".,;:!?\"'()[]{}")
 
 
 class JobStatus(BaseModel):
@@ -53,10 +67,50 @@ def _dump_paper(paper: Any) -> dict:
     return {"title": str(paper)}
 
 
+def _dump_insight(insight: Any, paper: Any | None) -> dict:
+    if hasattr(insight, "model_dump"):
+        data = insight.model_dump(mode="json")
+    elif isinstance(insight, dict):
+        data = dict(insight)
+    else:
+        data = {"paper_id": str(insight)}
+    out = dict(data)
+    out["evidence"] = list(data.get("evidence", []))
+    if paper is not None:
+        out["combined_score"] = getattr(paper, "combined_score", None)
+        out["llm_relevance"] = getattr(paper, "llm_relevance", None)
+        out["llm_reason"] = getattr(paper, "llm_reason", None)
+    return out
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="Research Agent API", version="0.1.0")
     jobs: dict[str, dict] = {}
+    # In-memory cache: normalized topic -> most recent research_id. Re-submitting
+    # the same topic reuses the existing queued/running/completed run instead of
+    # burning another ~minutes (and LLM quota) on an identical pipeline.
+    topic_index: dict[str, str] = {}
+    jobs_lock = threading.Lock()
+    # Background research runs do heavy blocking work (torch embeddings, curl
+    # subprocesses, MuPDF/OCR parsing). Running them on the FastAPI event loop
+    # starves the polling GET /research/{id} endpoints, so the Next proxy
+    # times out with 500s. A bounded thread pool keeps the HTTP loop free.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            yield
+        finally:
+            executor.shutdown(wait=False)
+
+    app = FastAPI(title="Research Agent API", version="0.1.0", lifespan=lifespan)
     app.state.jobs = jobs
+    app.state.executor = executor
+
+    def _run_job_thread(research_id: str, topic: str) -> None:
+        # Each worker thread runs the graph in its own fresh loop; the heavy
+        # blocking work keeps the HTTP event loop responsive.
+        asyncio.run(_run_job(research_id, topic))
 
     async def _run_job(research_id: str, topic: str) -> None:
         job = jobs[research_id]
@@ -64,10 +118,19 @@ def create_app() -> FastAPI:
         job["stage"] = "starting"
         job["progress"] = 0.05
         try:
+            # A fresh run must not inherit a previous run's quota exhaustion
+            # (the circuit breaker is process-wide so it has to be reset).
+            reset_llm_availability()
             # Stream node-by-node (instead of one opaque await) so long
             # runs report live stage/progress instead of stalling at 0.5.
             graph = build_graph()
             merged: dict = dict(initial_state(topic, run_id=research_id))
+            # Carry a pre-run degraded warning into the graph's error list so
+            # it surfaces in the pipeline-warnings UI even if the run itself
+            # recovers (fresh quota became available mid-run).
+            pre_warnings = [job["pre_warning"]] if job.get("pre_warning") else []
+            if pre_warnings:
+                merged["errors"] = [*pre_warnings, *merged.get("errors", [])]
             async for event in graph.astream(merged):
                 for node, update in event.items():
                     if isinstance(update, dict):
@@ -77,33 +140,64 @@ def create_app() -> FastAPI:
                         job["stage"] = stage
                         job["progress"] = progress
             final = merged
-            job["result"] = final
-            job["errors"] = list(final.get("errors", []))
-            job["run_metadata"] = dict(final.get("run_metadata", {}))
-            job["status"] = "completed"
-            job["stage"] = "completed"
-            job["progress"] = 1.0
+            with jobs_lock:
+                meta = dict(final.get("run_metadata", {}))
+                meta["llm_degraded"] = is_llm_degraded()
+                job["result"] = final
+                job["errors"] = list(final.get("errors", []))
+                job["run_metadata"] = meta
+                job["status"] = "completed"
+                job["stage"] = "completed"
+                job["progress"] = 1.0
         except Exception as exc:  # noqa: BLE001
-            job["status"] = "failed"
-            job["stage"] = "failed"
-            job["error"] = str(exc)
+            with jobs_lock:
+                job["status"] = "failed"
+                job["stage"] = "failed"
+                job["error"] = str(exc)
 
     @app.post("/research", response_model=JobCreated, status_code=202)
     async def submit_research(req: TopicRequest) -> JobCreated:
+        key = _normalize_topic(req.topic)
+        with jobs_lock:
+            existing_id = topic_index.get(key)
+            if existing_id and existing_id in jobs:
+                existing = jobs[existing_id]
+                if existing["status"] in ("queued", "running", "completed"):
+                    # Reuse the existing run for this topic (in-memory cache).
+                    warning = existing.get("pre_warning")
+                    return JobCreated(
+                        research_id=existing_id,
+                        status=existing["status"],
+                        cached=True,
+                        warning=warning,
+                    )
+        # Pre-run degraded check: warn up front (without blocking — a degraded
+        # run still completes with metadata-only summaries) rather than have the
+        # user wonder why every paper page is near-empty.
+        pre_warning: str | None = None
+        if is_llm_degraded():
+            pre_warning = (
+                "LLM quota is currently exhausted. This run will still proceed, "
+                "but papers may show metadata-only summaries until the quota "
+                "resets (full-text analysis needs the LLM)."
+            )
         research_id = str(uuid.uuid4())
-        jobs[research_id] = {
-            "research_id": research_id,
-            "topic": req.topic,
-            "status": "queued",
-            "stage": "queued",
-            "progress": 0.0,
-            "error": None,
-            "errors": [],
-            "run_metadata": {},
-            "result": None,
-        }
-        asyncio.get_running_loop().create_task(_run_job(research_id, req.topic))
-        return JobCreated(research_id=research_id, status="queued")
+        with jobs_lock:
+            jobs[research_id] = {
+                "research_id": research_id,
+                "topic": req.topic,
+                "status": "queued",
+                "stage": "queued",
+                "progress": 0.0,
+                "error": None,
+                "errors": [],
+                "pre_warning": pre_warning,
+                "run_metadata": {"llm_degraded": pre_warning is not None},
+                "result": None,
+            }
+            topic_index[key] = research_id
+        executor.submit(_run_job_thread, research_id, req.topic)
+        return JobCreated(research_id=research_id, status="queued", warning=pre_warning)
 
     def _get_job(research_id: str) -> dict:
         job = jobs.get(research_id)
@@ -143,6 +237,21 @@ def create_app() -> FastAPI:
             )
         papers = job["result"].get("selected_papers", [])
         return {"papers": [_dump_paper(p) for p in papers]}
+
+    @app.get("/research/{research_id}/insights")
+    async def get_insights(research_id: str) -> dict:
+        job = _get_job(research_id)
+        if job["status"] != "completed" or not job["result"]:
+            raise HTTPException(
+                status_code=409, detail=f"job not completed (status={job['status']})"
+            )
+        insights = job["result"].get("paper_insights", [])
+        papers_by_id = {
+            p.paper_id: p for p in job["result"].get("selected_papers", [])
+        }
+        return {
+            "insights": [_dump_insight(i, papers_by_id.get(i.paper_id)) for i in insights]
+        }
 
     return app
 

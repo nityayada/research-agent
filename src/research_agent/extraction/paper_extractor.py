@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import logging
+import re
+
 from research_agent.llm.client import LLMClient
 from research_agent.models.schemas import Evidence, PaperInsight, PaperMetadata, PaperRole
+
+_log = logging.getLogger(__name__)
 
 _EXTRACTION_PROMPT = """Given the full text of an academic paper, extract structured research information.
 
@@ -10,7 +15,8 @@ Paper Title: "{title}"
 Paper Text:
 {paper_text}
 
-Extract the following fields as a JSON object:
+Extract the following fields as a JSON object. Keep every string a single
+short sentence and every list at most 4 items:
 
 {{
   "problem": "What problem does this paper solve?",
@@ -37,7 +43,7 @@ Extract the following fields as a JSON object:
   ]
 }}
 
-Return only the JSON object."""
+Include at most 3 evidence items. Return only the JSON object."""
 
 
 async def extract_insights(
@@ -57,7 +63,7 @@ async def extract_insights(
                 {
                     "role": "user",
                     "content": _EXTRACTION_PROMPT.format(
-                        title=paper.title, paper_text=document_text[:5000]
+                        title=paper.title, paper_text=document_text[:3000]
                     ),
                 },
             ],
@@ -122,20 +128,27 @@ async def extract_insights(
                     "evidence",
                 ],
             },
-            max_tokens=4096,
+            max_tokens=2048,
             temperature=0.2,
             retries=3,
         )
 
-        evidence = [
-            Evidence(
-                claim=e.get("claim", ""),
-                section=e.get("section", ""),
-                page=e.get("page"),
-                paper_id=paper.paper_id,
-            )
-            for e in result.get("evidence", [])
-        ]
+        evidence_data = result.get("evidence") or []
+        if not isinstance(evidence_data, list):
+            evidence_data = []
+        evidence = []
+        for e in evidence_data:
+            try:
+                evidence.append(
+                    Evidence(
+                        claim=e.get("claim", ""),
+                        section=e.get("section", ""),
+                        page=e.get("page"),
+                        source_paper_id=paper.paper_id,
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
 
         paper_role_str = result.get("paper_role", "application")
         try:
@@ -164,12 +177,54 @@ async def extract_insights(
             paper_role=paper_role,
             evidence=evidence,
         )
-    except Exception:  # noqa: BLE001
-        return PaperInsight(
-            paper_id=paper.paper_id,
-            title=paper.title,
-            year=_extract_year(paper.published_date),
+    except Exception as exc:  # noqa: BLE001
+        # Surface why extraction failed so a degraded landscape is diagnosable
+        # (missing API key, provider errors, oversized output, ...) instead of
+        # silently producing an insight with only paper_id/title/year.
+        _log.error(
+            "extraction failed, returning metadata-only insight (paper_id=%s): %s",
+            paper.paper_id,
+            f"{type(exc).__name__}: {exc}",
         )
+        return _metadata_insight(paper)
+
+
+def _sentences(text: str) -> list[str]:
+    """Split prose into sentence-like chunks. The lookahead only breaks after
+    sentence-ending punctuation followed by a capital/digit, so abbreviations
+    like "e.g." or "et al." stay intact."""
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", " ".join(text.split()))
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _metadata_insight(paper: PaperMetadata) -> PaperInsight:
+    """Metadata-derived PaperInsight used when LLM extraction is unavailable.
+
+    Only honestly-derivable content is filled — the abstract's opening
+    sentences as ``problem`` and its closing sentences as ``key_idea`` (the
+    contribution is usually stated there) — so a degraded run still renders a
+    useful page without inventing technical details.
+    """
+    abstract = " ".join((paper.abstract or "").split())
+    sentences = _sentences(abstract)
+    opening = sentences[:2]
+    # Closing sentences form the key idea, but never overlap the opening: with
+    # exactly 3 sentences only the last belongs to the idea, with 4+ the last
+    # two do, and a 1-2 sentence abstract has no separate key idea.
+    if len(sentences) >= 4:
+        closing = sentences[-2:]
+    elif len(sentences) == 3:
+        closing = [sentences[-1]]
+    else:
+        closing = []
+    return PaperInsight(
+        paper_id=paper.paper_id,
+        title=paper.title,
+        year=_extract_year(paper.published_date),
+        problem=" ".join(opening) or abstract[:300] or paper.title,
+        key_idea=" ".join(closing),
+        is_metadata_only=True,
+    )
 
 
 def _extract_year(published_date: str | None) -> int | None:

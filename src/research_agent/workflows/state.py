@@ -17,6 +17,7 @@ class ResearchWorkflowState(TypedDict, total=False):
     topic: str
     run_id: str | None
     expanded_queries: list[str]
+    canonical_titles: list[str]
     candidate_papers: list[PaperMetadata]
     ranked_papers: list[PaperMetadata]
     selected_papers: list[PaperMetadata]
@@ -36,6 +37,7 @@ def initial_state(topic: str, run_id: str | None = None) -> ResearchWorkflowStat
         "topic": topic,
         "run_id": run_id,
         "expanded_queries": [],
+        "canonical_titles": [],
         "candidate_papers": [],
         "ranked_papers": [],
         "selected_papers": [],

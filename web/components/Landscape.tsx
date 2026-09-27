@@ -1,26 +1,33 @@
+import Link from "next/link";
 import type { Landscape } from "@/lib/api";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="rounded-lg border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-      <h2 className="mb-3 text-xl font-semibold text-zinc-900 dark:text-zinc-50">{title}</h2>
+    <section className="rounded-xl border border-app-border bg-app-surface p-5">
+      <h2 className="mb-3 text-xl font-semibold text-app-heading">{title}</h2>
       {children}
     </section>
   );
 }
 
-export default function LandscapeView({ landscape }: { landscape: Landscape }) {
+export default function LandscapeView({
+  landscape,
+  researchId,
+}: {
+  landscape: Landscape;
+  researchId?: string;
+}) {
   return (
     <div className="space-y-6">
       <Section title="Overview">
-        <p className="text-zinc-700 dark:text-zinc-300">{landscape.overview}</p>
+        <p className="text-app-ink">{landscape.overview}</p>
       </Section>
 
       <Section title={`Key Papers (${landscape.key_papers.length})`}>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead>
-              <tr className="border-b border-zinc-200 text-zinc-500 dark:border-zinc-700">
+              <tr className="border-b border-app-border text-app-muted">
                 <th className="py-2 pr-4">Title</th>
                 <th className="py-2 pr-4">Year</th>
                 <th className="py-2 pr-4">Role</th>
@@ -29,17 +36,28 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
             </thead>
             <tbody>
               {landscape.key_papers.map((p) => (
-                <tr key={p.paper_id} className="border-b border-zinc-100 dark:border-zinc-800">
-                  <td className="py-2 pr-4 font-medium">{p.title}</td>
+                <tr key={p.paper_id} className="border-b border-app-border">
+                  <td className="py-2 pr-4 font-medium">
+                    {researchId ? (
+                      <Link
+                        href={`/research/${researchId}/papers/${p.paper_id}`}
+                        className="text-app-accent underline decoration-app-accent/40 underline-offset-2 transition-colors hover:decoration-app-accent"
+                      >
+                        {p.title}
+                      </Link>
+                    ) : (
+                      p.title
+                    )}
+                  </td>
                   <td className="py-2 pr-4">{p.year ?? "—"}</td>
                   <td className="py-2 pr-4">
                     {p.role && (
-                      <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-xs dark:bg-zinc-800">
+                      <span className="rounded-full bg-app-surface-2 px-2 py-0.5 text-xs text-app-muted">
                         {p.role}
                       </span>
                     )}
                   </td>
-                  <td className="py-2 text-zinc-600 dark:text-zinc-400">{p.why_it_matters}</td>
+                  <td className="py-2 text-app-muted">{p.why_it_matters}</td>
                 </tr>
               ))}
             </tbody>
@@ -50,10 +68,10 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
       <Section title={`Research Themes (${landscape.themes.length})`}>
         <div className="grid gap-3 sm:grid-cols-2">
           {landscape.themes.map((t) => (
-            <div key={t.theme} className="rounded-md border border-zinc-200 p-3 dark:border-zinc-700">
-              <h3 className="font-medium">{t.theme}</h3>
-              <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">{t.description}</p>
-              <p className="mt-2 text-xs text-zinc-500">
+            <div key={t.theme} className="rounded-lg border border-app-border bg-app-card p-3">
+              <h3 className="font-medium text-app-heading">{t.theme}</h3>
+              <p className="mt-1 text-sm text-app-muted">{t.description}</p>
+              <p className="mt-2 text-xs text-app-muted">
                 {t.papers.length} papers · {t.concepts.join(", ")}
               </p>
             </div>
@@ -62,12 +80,12 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
       </Section>
 
       <Section title="Evolution">
-        <p className="mb-3 font-mono text-sm text-zinc-600 dark:text-zinc-400">{landscape.evolution}</p>
-        <ol className="relative space-y-3 border-l border-zinc-200 pl-4 dark:border-zinc-700">
+        <p className="mb-3 font-mono text-sm text-app-muted">{landscape.evolution}</p>
+        <ol className="relative space-y-3 border-l border-app-border pl-4">
           {landscape.timeline.map((e) => (
             <li key={e.paper_id}>
-              <span className="text-sm font-medium">{e.year ?? "?"} — {e.title}</span>
-              <p className="text-sm text-zinc-600 dark:text-zinc-400">{e.milestone}</p>
+              <span className="text-sm font-medium text-app-ink">{e.year ?? "?"} — {e.title}</span>
+              <p className="text-sm text-app-muted">{e.milestone}</p>
             </li>
           ))}
         </ol>
@@ -77,10 +95,10 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
         <ul className="space-y-2 text-sm">
           {landscape.relationships.map((r, i) => (
             <li key={`${r.source}-${r.target}-${i}`}>
-              <code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">{r.source}</code>
-              <span className="mx-2 font-medium text-zinc-700 dark:text-zinc-300">—{r.relation}→</span>
-              <code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">{r.target}</code>
-              <span className="ml-2 text-xs text-zinc-500">({Math.round(r.confidence * 100)}%)</span>
+              <code className="rounded bg-app-surface-2 px-1 text-app-ink">{r.source}</code>
+              <span className="mx-2 font-medium text-app-ink">—{r.relation}→</span>
+              <code className="rounded bg-app-surface-2 px-1 text-app-ink">{r.target}</code>
+              <span className="ml-2 text-xs text-app-muted">({Math.round(r.confidence * 100)}%)</span>
             </li>
           ))}
         </ul>
@@ -89,16 +107,16 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
       <Section title={`Reading Path (${landscape.reading_path.length})`}>
         <ol className="space-y-3">
           {landscape.reading_path.map((s, i) => (
-            <li key={s.paper_id} className="rounded-md border border-zinc-200 p-3 dark:border-zinc-700">
-              <p className="font-medium">
+            <li key={s.paper_id} className="rounded-lg border border-app-border bg-app-card p-3">
+              <p className="font-medium text-app-ink">
                 {i + 1}. {s.title}
               </p>
-              <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">{s.reason_to_read}</p>
-              <p className="mt-1 text-sm">
+              <p className="mt-1 text-sm text-app-muted">{s.reason_to_read}</p>
+              <p className="mt-1 text-sm text-app-ink">
                 <span className="font-medium">Learn: </span>{s.what_to_learn}
               </p>
               {s.prerequisite.length > 0 && (
-                <p className="mt-1 text-xs text-zinc-500">Prerequisites: {s.prerequisite.join(", ")}</p>
+                <p className="mt-1 text-xs text-app-muted">Prerequisites: {s.prerequisite.join(", ")}</p>
               )}
             </li>
           ))}
@@ -109,8 +127,8 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
         <ul className="space-y-2">
           {landscape.current_directions.map((c) => (
             <li key={c.paper_id} className="text-sm">
-              <span className="font-medium">{c.title}</span>
-              <span className="text-zinc-600 dark:text-zinc-400"> — {c.key_idea}</span>
+              <span className="font-medium text-app-ink">{c.title}</span>
+              <span className="text-app-muted"> — {c.key_idea}</span>
             </li>
           ))}
         </ul>
@@ -124,15 +142,15 @@ export default function LandscapeView({ landscape }: { landscape: Landscape }) {
                 href={`https://arxiv.org/abs/${s.paper_id}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-blue-600 underline dark:text-blue-400"
+                className="text-app-accent underline decoration-app-accent/40 underline-offset-2 transition-colors hover:decoration-app-accent"
               >
                 {s.title}
               </a>
-              <span className="ml-2 text-zinc-500">({s.year ?? "?"})</span>
+              <span className="ml-2 text-app-muted">({s.year ?? "?"})</span>
             </li>
           ))}
         </ul>
-        <p className="mt-4 text-xs text-zinc-500 dark:text-zinc-400">
+        <p className="mt-4 text-xs text-app-muted">
           Thank you to arXiv for use of its open access interoperability.
         </p>
       </Section>

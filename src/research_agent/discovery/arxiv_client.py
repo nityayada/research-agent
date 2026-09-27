@@ -29,6 +29,8 @@ _ARXIV_NS = "http://arxiv.org/schemas/atom"
 
 # HTTP statuses that mean "slow down", not "bad request".
 _RATE_LIMIT_STATUS = {406, 429, 503}
+# Plus "no HTTP response at all" (timeout / connection reset / DNS): transient.
+_TRANSIENT_STATUS = _RATE_LIMIT_STATUS | {0}
 # Exponential backoff for rate-limited requests: 30s, 60s, then give up.
 _RATE_LIMIT_BACKOFF_BASE = 30.0
 _RATE_LIMIT_ATTEMPTS = 3
@@ -49,13 +51,32 @@ def _clean(text: str | None) -> str:
     return " ".join((text or "").split())
 
 
-def _build_query_url(query: str, max_results: int, start: int = 0) -> str:
+# arXiv query field prefixes. Queries that already carry one (e.g. the
+# canonical-title pass builds 'ti:"Attention Is All You Need"') must NOT be
+# wrapped in another all:"..." — arXiv would mangle the nested quotes into a
+# fuzzy term match instead of an exact title search.
+_QUERY_FIELD_PREFIXES = {"all", "ti", "abs", "au", "cat", "co", "jr", "rn"}
+
+
+def _field_prefixed(query: str) -> bool:
+    head = query.split(":", 1)[0].strip().lower() if ":" in query else ""
+    return head in _QUERY_FIELD_PREFIXES
+
+
+def _build_query_url(
+    query: str, max_results: int, start: int = 0, categories: list[str] | None = None
+) -> str:
     # NOTE on arXiv ToU "pagination slicing" (1,000-2,000 per page): that rule
     # targets bulk harvesting. We run relevance-ranked *search*, where small
     # slices are politer to the servers, so callers request 25/page and page
     # further with `start` only when more results are actually needed.
+    if categories:
+        cat_expr = "(" + " OR ".join(f"cat:{c}" for c in categories) + ")"
+        search_query = f'{query} AND {cat_expr}' if _field_prefixed(query) else f'all:"{query}" AND {cat_expr}'
+    else:
+        search_query = query if _field_prefixed(query) else f'all:"{query}"'
     params = (
-        f"search_query={quote_plus(query)}"
+        f"search_query={quote_plus(search_query)}"
         f"&id_list="
         f"&sortBy=relevance&sortOrder=descending"
         f"&start={start}&max_results={max_results}"
@@ -180,7 +201,9 @@ def _entry_to_paper(entry: dict, fetched_at: datetime | None = None) -> PaperMet
 
 
 async def _fetch_query(query: str, max_results: int, start: int = 0) -> list[PaperMetadata]:
-    url = _build_query_url(query, max_results, start)
+    url = _build_query_url(
+        query, max_results, start, categories=settings.arxiv_category_list
+    )
     xml_text = await asyncio.to_thread(_fetch_feed_xml, url)
     fetched_at = datetime.now(UTC)
     return [_entry_to_paper(e, fetched_at) for e in _parse_feed(xml_text)]
@@ -192,7 +215,9 @@ async def search_arxiv(query: str, max_results: int = 25, start: int = 0) -> lis
         try:
             return await _fetch_query(query, max_results, start)
         except FeedFetchError as exc:
-            if exc.status in _RATE_LIMIT_STATUS and attempt < _RATE_LIMIT_ATTEMPTS - 1:
+            # Transient failures (rate limits + no-response timeouts) get
+            # exponential backoff; hard HTTP errors fail fast.
+            if exc.status in _TRANSIENT_STATUS and attempt < _RATE_LIMIT_ATTEMPTS - 1:
                 await asyncio.sleep(_RATE_LIMIT_BACKOFF_BASE * (2**attempt))
                 continue
             raise

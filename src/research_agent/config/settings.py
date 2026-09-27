@@ -2,10 +2,15 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# settings.py lives at <repo>/src/research_agent/config/settings.py, so the
+# repository root is three levels up. Loading .env from there is what lets
+# LLM_API_KEY etc. actually reach the pipeline.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=Path(__file__).parents[2] / ".env",
+        env_file=_REPO_ROOT / ".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
     )
@@ -25,19 +30,42 @@ class Settings(BaseSettings):
     # ArXiv
     ARXIV_MAX_RESULTS: int = 50
     ARXIV_DELAY: float = 3.0
+    # Comma-separated arXiv categories to restrict discovery to (keeps
+    # unrelated fields like astro surveys out of CS/ML topics). Empty disables.
+    ARXIV_CATEGORIES: str = "cs.CL,cs.LG,cs.AI,cs.IR"
     # Contact email for the arXiv User-Agent header (arXiv ToU asks for
     # identification so sysadmins can reach out instead of blocking).
     ARXIV_CONTACT_EMAIL: str | None = None
 
+    # OpenAlex
+    # Contact email for OpenAlex's polite pool (higher rate limits). Falls back
+    # to ARXIV_CONTACT_EMAIL, then a generic placeholder.
+    OPENALEX_MAILTO: str | None = None
+
     # Ranking
     BM25_WEIGHT: float = 0.4
     SEMANTIC_WEIGHT: float = 0.6
+    # Weight for the citation-count signal (OpenAlex) blended into the final
+    # combined score, so highly-cited/milestone papers outrank equal-relevance
+    # recent ones. The citation term is log-scaled and normalized to 0..1.
+    CITATION_WEIGHT: float = 0.25
     TOP_K_CANDIDATES: int = 50
-    FINAL_PAPER_COUNT: int = 15
+    # Papers ranked into the parse pool (download+extract this many), then the
+    # best FINAL_PAPER_COUNT survivors are selected. Parsing a superset makes
+    # the final count resilient to PDF download/OCR failures. Kept deliberately
+    # small: extraction is the dominant cost of a run (provider OTPM budgets),
+    # so a leaner pool keeps runs fast while canonical/milestone papers are
+    # still guaranteed a slot by the select node.
+    PARSE_POOL_COUNT: int = 6
+    FINAL_PAPER_COUNT: int = 5
 
     # Paths
-    PROJECT_ROOT: Path = Path(__file__).parents[2]
+    PROJECT_ROOT: Path = _REPO_ROOT
     DATA_DIR: Path = PROJECT_ROOT / "data"
+    # On-disk cache of parsed PDF *text* keyed by arXiv id (never the PDF
+    # binary, per arXiv ToU). Re-hashing the same paper on a repeated topic
+    # skips the curl download + MuPDF/OCR parse.
+    PARSED_CACHE_DIR: Path = DATA_DIR / "parsed"
     PROMPTS_DIR: Path = PROJECT_ROOT / "prompts"
     DOCS_DIR: Path = PROJECT_ROOT / "docs"
 
@@ -45,11 +73,20 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     @property
+    def arxiv_category_list(self) -> list[str] | None:
+        cats = [c.strip() for c in self.ARXIV_CATEGORIES.split(",") if c.strip()]
+        return cats or None
+
+    @property
     def arxiv_user_agent(self) -> str:
         base = "ResearchAgent/1.0"
         if self.ARXIV_CONTACT_EMAIL:
             return f"{base} (mailto:{self.ARXIV_CONTACT_EMAIL})"
         return base
+
+    @property
+    def openalex_mailto(self) -> str:
+        return self.OPENALEX_MAILTO or self.ARXIV_CONTACT_EMAIL or "researchagent@example.com"
 
     @property
     def llm_client_kwargs(self) -> dict:

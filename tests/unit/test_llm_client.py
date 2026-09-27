@@ -3,9 +3,13 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from openai import BadRequestError
+from openai import BadRequestError, RateLimitError
 
-from research_agent.llm.client import LLMClient
+from research_agent.llm.client import (
+    LLMClient,
+    LLMDegradedError,
+    reset_llm_availability,
+)
 
 
 def _response(content: str | None) -> MagicMock:
@@ -32,7 +36,8 @@ def _bad_request() -> BadRequestError:
 
 
 def test_llm_client_defaults():
-    client = LLMClient()
+    # Hermetic: explicit model so a developer's .env model can't leak in.
+    client = LLMClient(model="llama-3.3-70b-versatile")
     assert client.model == "llama-3.3-70b-versatile"
 
 
@@ -102,3 +107,59 @@ async def test_complete_json_passes_timeout_per_call():
     await client.complete_json([{"role": "user", "content": "hi"}], {"type": "object"})
     _, kwargs = client.client.chat.completions.create.call_args
     assert kwargs["timeout"] == LLMClient.REQUEST_TIMEOUT
+
+
+def _rate_limit(message: str) -> RateLimitError:
+    response = MagicMock()
+    response.status_code = 429
+    return RateLimitError(message, response=response, body=None)
+
+
+@pytest.mark.asyncio
+async def test_quota_exhaustion_degrades_and_fails_fast():
+    # A terminal "tokens per day" capacity error must flip the run into
+    # degraded mode so later LLM calls fail instantly instead of retrying.
+    client = _client_with([_rate_limit("Rate limit ... tokens per day (TPD): Limit 200000")])
+    with pytest.raises(LLMDegradedError):
+        await client.complete_json([{"role": "user", "content": "hi"}], {"type": "object"})
+    assert client.client.chat.completions.create.call_count == 1
+
+    # Even a fresh client is guarded while degraded: zero extra API calls.
+    client2 = _client_with([_response('{"a": 1}')])
+    with pytest.raises(LLMDegradedError):
+        await client2.complete_json([{"role": "user", "content": "hi"}], {"type": "object"})
+    assert client2.client.chat.completions.create.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_transient_rate_limit_streak_degrades():
+    minute_limit = _rate_limit("Rate limit reached ... output tokens per minute (OTPM)")
+    client = _client_with([minute_limit, minute_limit])
+    with pytest.raises(LLMDegradedError):
+        await client.complete_json(
+            [{"role": "user", "content": "hi"}], {"type": "object"}, retries=1
+        )
+    # Two consecutive transient rate limits flip degraded (schema + object).
+    assert client.client.chat.completions.create.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_transient_rate_limit_recovers_between_calls():
+    # A single OTPM blip (then success) should NOT flip degraded.
+    client = _client_with([_rate_limit("output tokens per minute"), _response('{"a": 1}')])
+    result = await client.complete_json(
+        [{"role": "user", "content": "hi"}], {"type": "object"}, retries=1
+    )
+    assert result == {"a": 1}
+
+
+@pytest.mark.asyncio
+async def test_reset_restores_availability():
+    client = _client_with([_rate_limit("tokens per day (TPD)")])
+    with pytest.raises(LLMDegradedError):
+        await client.complete_json([{"role": "user", "content": "hi"}], {"type": "object"})
+
+    reset_llm_availability()
+    client2 = _client_with([_response('{"a": 1}')])
+    result = await client2.complete_json([{"role": "user", "content": "hi"}], {"type": "object"})
+    assert result == {"a": 1}

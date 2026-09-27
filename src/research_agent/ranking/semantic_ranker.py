@@ -55,3 +55,20 @@ class EmbeddingRanker:
             paper.semantic_score = float(score)
 
         return [p for p, _ in top]
+
+
+_embedder_cache: EmbeddingRanker | None = None
+
+
+def get_embedder() -> EmbeddingRanker:
+    """Return a shared EmbeddingRanker, loaded once instead of per-run.
+
+    SentenceTransformer loads model weights + (first time) downloads them from
+    the HF Hub. Per-run construction made every research job pay that cost and
+    stall; the singleton is built lazily inside a worker thread anyway, so the
+    API event loop never blocks on it.
+    """
+    global _embedder_cache
+    if _embedder_cache is None:
+        _embedder_cache = EmbeddingRanker()
+    return _embedder_cache

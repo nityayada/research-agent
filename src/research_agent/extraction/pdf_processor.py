@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import fitz
+
+# PyMuPDF prints benign lower-level warnings (e.g. "cannot create appearance
+# stream for Screen annotations") that are noise for text extraction. They do
+# not affect extracted text, so keep the parser output clean.
+try:
+    fitz.TOOLS.mupdf_display_warnings(False)
+except (AttributeError, TypeError, OSError):
+    pass
 
 from research_agent.config.settings import settings
 from research_agent.models.schemas import PaperMetadata
@@ -15,6 +24,38 @@ from research_agent.models.schemas import PaperMetadata
 # discovery/arxiv_client.py. Download PDFs with curl.
 # Per-PDF download cap: fail fast so one slow host can't stall the pipeline.
 CURL_TIMEOUT = 30
+
+
+def _cache_path(paper_id: str) -> Path:
+    safe_id = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in paper_id)
+    return settings.PARSED_CACHE_DIR / f"{safe_id}.json"
+
+
+def load_parsed_cache(paper_id: str) -> dict | None:
+    """Return cached parsed text for a paper, or None on a miss/corrupt file.
+
+    arXiv ToU-blessed: we cache the *extracted text* (the paper's own words),
+    never the PDF binary, so repeated topics skip the curl download + MuPDF/
+    OCR parse entirely.
+    """
+    path = _cache_path(paper_id)
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and "text" in data else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_parsed_cache(paper_id: str, parsed: dict) -> None:
+    try:
+        path = _cache_path(paper_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(parsed), encoding="utf-8")
+    except (OSError, ValueError, TypeError):
+        # A failed cache write is never fatal to the pipeline.
+        pass
 
 
 def _find_curl() -> str | None:
@@ -237,6 +278,11 @@ def process_paper(paper: PaperMetadata) -> dict:
     if not paper.pdf_url:
         raise ValueError(f"No PDF URL for paper {paper.paper_id}")
 
+    cached = load_parsed_cache(paper.paper_id)
+    if cached is not None:
+        cached["cached"] = True
+        return cached
+
     # Transient download: the PDF lives only inside this temp dir and is
     # deleted after extraction (arXiv ToU: no storing/serving PDFs).
     safe_id = "".join(c if c.isalnum() or c in "._-" else "_" for c in paper.paper_id)
@@ -255,10 +301,14 @@ def process_paper(paper: PaperMetadata) -> dict:
                 except Exception:  # noqa: BLE001
                     parsed["ocr_failed"] = True
 
+            parsed["cached"] = False
+            save_parsed_cache(paper.paper_id, parsed)
             return parsed
         except Exception:  # noqa: BLE001
             try:
                 ocr_result = ocr_fallback(pdf_path)
+                ocr_result["cached"] = False
+                save_parsed_cache(paper.paper_id, ocr_result)
                 return ocr_result
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(f"Failed to process paper {paper.paper_id}: {exc}")
