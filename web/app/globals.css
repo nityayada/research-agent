@@ -1,80 +1,330 @@
 @import "tailwindcss";
 
+/*
+ * Design tokens.
+ *
+ * Everything visual resolves through this file: colour, radius, type scale and
+ * motion. Components only ever reference `app-*` utilities, so re-theming is a
+ * change here and nowhere else, and the two themes cannot drift apart because
+ * they are literally the same token names with different values.
+ *
+ * The palette is deliberately near-monochrome with a single muted sage accent.
+ * It is used for exactly three things: the active pipeline step, links, and
+ * focus rings. There are no gradients and no decorative colour, because colour
+ * that carries no meaning is what makes an interface read as generic.
+ */
+
 :root {
-  --app-bg: #f4f1e8;
+  /* --- surfaces ------------------------------------------------------- */
+  --app-bg: #fafaf9;
   --app-surface: #ffffff;
-  --app-surface-2: #fbfaf4;
-  --app-card: #fffefb;
-  --app-border: #e5dfcc;
-  --app-ink: #292722;
-  --app-heading: #221f1a;
-  --app-muted: #6e6757;
-  --app-accent: #2563eb;
-  --app-accent-strong: #1d4ed8;
-  --app-accent-soft: #e7eefc;
-  --app-glow: rgba(37, 99, 235, 0.12);
-  --app-success: #15803d;
-  --app-warn: #b45309;
-  --app-danger: #b91c1c;
-  --app-danger-soft: #fdecec;
-  --app-warn-soft: #fdf3e0;
+  --app-surface-2: #f4f4f2;
+  --app-surface-3: #ecebe8;
+
+  /* --- lines ----------------------------------------------------------- */
+  --app-border: #e6e5e1;
+  --app-border-strong: #d3d2cd;
+
+  /* --- type ------------------------------------------------------------ */
+  --app-ink: #1a1a18;
+  --app-heading: #111110;
+  --app-muted: #56554f;
+  --app-faint: #6f6e69;
+
+  /* --- accent ---------------------------------------------------------- */
+  --app-accent: #2c7665;
+  --app-accent-strong: #256556;
+  --app-accent-soft: #e8f1ee;
+  --app-accent-line: #bcd8cf;
+
+  /* --- status (muted; never a filled alert surface) --------------------- */
+  --app-danger: #9b3226;
+  --app-danger-soft: #faf1ef;
+
+  /* --- categorical -------------------------------------------------------
+   * Only the architecture graph's typology legend uses these. That legend has
+   * eight categories which have to be tellable apart, so it cannot be
+   * monochrome — but they are low-chroma earth and slate rather than saturated
+   * hues, because they sit next to body text and must not read as UI chrome.
+   * Alarming in that legend is "this label is not backed by a quote".
+   */
+  --app-success: #467554;
+  --app-warn: #826637;
+
+  /* --- type scale ------------------------------------------------------
+   * Named by role, not by size, so a component states what a piece of text
+   * *is* and the scale stays coherent when the sizes are retuned.
+   */
+  --app-text-display: 2.125rem;
+  --app-text-title: 1.5rem;
+  --app-text-heading: 1.1875rem;
+  --app-text-body: 0.9375rem;
+  --app-text-small: 0.8125rem;
+  --app-text-micro: 0.75rem;
+
+  --app-leading-display: 1.2;
+  --app-leading-body: 1.65;
+
+  /* --- motion ----------------------------------------------------------
+   * Deliberately short. Long easing on a text-heavy interface reads as lag,
+   * not as polish.
+   */
+  --app-ease: cubic-bezier(0.2, 0, 0, 1);
+  --app-duration: 200ms;
+
+  --app-measure: 68ch;
 }
 
 .dark {
-  --app-bg: #0b1220;
-  --app-surface: #141e37;
-  --app-surface-2: #1a2649;
-  --app-card: #101a31;
-  --app-border: #263250;
-  --app-ink: #e7eaf2;
-  --app-heading: #f2f5fd;
-  --app-muted: #98a4c2;
-  --app-accent: #60a5fa;
-  --app-accent-strong: #93c5fd;
-  --app-accent-soft: #1b2b50;
-  --app-glow: rgba(96, 165, 250, 0.16);
-  --app-success: #4ade80;
-  --app-warn: #fbbf24;
-  --app-danger: #f87171;
-  --app-danger-soft: #3a1620;
-  --app-warn-soft: #3a2a0e;
+  --app-bg: #0f1011;
+  --app-surface: #17181a;
+  --app-surface-2: #1e1f21;
+  --app-surface-3: #242628;
+
+  --app-border: #26272a;
+  --app-border-strong: #36383c;
+
+  --app-ink: #ececea;
+  --app-heading: #f5f5f3;
+  --app-muted: #adada6;
+  --app-faint: #888881;
+
+  --app-accent: #6bbfa6;
+  --app-accent-strong: #86cfb8;
+  --app-accent-soft: #16241f;
+  --app-accent-line: #2c4a41;
+
+  --app-danger: #e08a7d;
+  --app-danger-soft: #241816;
+
+  --app-success: #86b892;
+  --app-warn: #c9a874;
 }
 
 @theme inline {
   --color-app-bg: var(--app-bg);
   --color-app-surface: var(--app-surface);
   --color-app-surface-2: var(--app-surface-2);
-  --color-app-card: var(--app-card);
+  --color-app-surface-3: var(--app-surface-3);
   --color-app-border: var(--app-border);
+  --color-app-border-strong: var(--app-border-strong);
   --color-app-ink: var(--app-ink);
   --color-app-heading: var(--app-heading);
   --color-app-muted: var(--app-muted);
+  --color-app-faint: var(--app-faint);
   --color-app-accent: var(--app-accent);
   --color-app-accent-strong: var(--app-accent-strong);
   --color-app-accent-soft: var(--app-accent-soft);
-  --color-app-success: var(--app-success);
-  --color-app-warn: var(--app-warn);
+  --color-app-accent-line: var(--app-accent-line);
   --color-app-danger: var(--app-danger);
   --color-app-danger-soft: var(--app-danger-soft);
-  --color-app-warn-soft: var(--app-warn-soft);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-app-success: var(--app-success);
+  --color-app-warn: var(--app-warn);
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-serif: var(--font-newsreader), ui-serif, Georgia, serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  /* Small, quiet radii. Pills and 16px+ corners read as consumer-app default. */
+  --radius-xs: 3px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+
+  --text-display: var(--app-text-display);
+  --text-title: var(--app-text-title);
+  --text-heading: var(--app-text-heading);
+  --text-body: var(--app-text-body);
+  --text-small: var(--app-text-small);
+  --text-micro: var(--app-text-micro);
+
+  /* Layout measures. Exposed as container widths so the shell and the reading
+     column have one definition instead of an arbitrary value per page. */
+  --container-app-shell: 1400px;
+  --container-app-reading: 720px;
 }
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 html {
   scroll-behavior: smooth;
+  /* The theme class is set by a pre-hydration script, so this colour change is
+     the only thing that should ever paint over. */
+  background-color: var(--app-bg);
 }
 
 body {
   background-color: var(--app-bg);
   color: var(--app-ink);
-  font-family: var(--font-sans), Arial, Helvetica, sans-serif;
-  transition: background-color 0.25s ease, color 0.25s ease;
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  font-size: var(--app-text-body);
+  line-height: var(--app-leading-body);
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 150ms var(--app-ease), color 150ms var(--app-ease);
 }
 
 ::selection {
-  background-color: var(--app-accent);
-  color: #ffffff;
+  background-color: var(--app-accent-soft);
+  color: var(--app-heading);
+}
+
+/* --- primitives ---------------------------------------------------------- */
+
+/*
+ * Focus is always visible and always the same shape. Using a ring rather than a
+ * border-colour change keeps the hit target's geometry stable, so tabbing
+ * through the page does not make the layout twitch.
+ */
+.focus-ring:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+a,
+button,
+input,
+summary,
+[tabindex] {
+  outline-color: var(--app-accent);
+}
+
+/* Counts and identifiers must not jitter as they change. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * Zero-specificity so it can only ever *add* to whatever Tailwind's own
+ * `font-serif` sets, never fight it. Lets Newsreader use its optical-size axis
+ * so strokes stay even as the type grows — the reason a serif set at 34px
+ * looks different from the same face at 15px.
+ */
+:where(.font-serif) {
+  font-optical-sizing: auto;
+  font-kerning: normal;
+}
+
+/*
+ * Expand/collapse without a hardcoded max-height: animating 0fr -> 1fr on a grid
+ * lets the panel take its natural height, so a longer stage list is never
+ * clipped and no magic pixel value has to be kept in sync with the content.
+ */
+.collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--app-duration) var(--app-ease);
+}
+.collapse-grid > .collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.collapse-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+
+/*
+ * The shimmer is a clipped gradient sweep, not an opacity blink: it reads as
+ * "working" without the anxious flicker of a flashing element. `color` is set
+ * explicitly so the text is never transparent when the animation is off.
+ */
+@keyframes app-shimmer {
+  from {
+    background-position: 200% center;
+  }
+  to {
+    background-position: -200% center;
+  }
+}
+
+.shimmer-text {
+  color: var(--app-ink);
+  background-image: linear-gradient(
+    90deg,
+    var(--app-faint) 0%,
+    var(--app-ink) 42%,
+    var(--app-faint) 84%
+  );
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: app-shimmer 2.4s linear infinite;
+}
+
+@keyframes app-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.78);
+  }
+}
+
+/*
+ * The indeterminate sweep. A hairline that travels along a track reads as
+ * "still working" without implying a fraction it cannot know — the backend
+ * `progress` float is a per-node constant, not measured work, so showing a
+ * percentage here would be a number the UI cannot honestly stand behind.
+ */
+@keyframes app-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+
+.pulse-dot {
+  animation: app-pulse 1.9s var(--app-ease) infinite;
+}
+
+/* Placeholder rows. Same sweep as the shimmer so loading and working feel like
+   one system rather than two. */
+@keyframes app-skeleton {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+.skeleton {
+  background-image: linear-gradient(
+    90deg,
+    var(--app-surface-2) 0%,
+    var(--app-surface-3) 45%,
+    var(--app-surface-2) 90%
+  );
+  background-size: 220% 100%;
+  animation: app-skeleton 2.2s linear infinite;
+  border-radius: var(--radius-xs);
+}
+
+/*
+ * Motion is decoration. Anyone who has asked the OS for less of it gets a
+ * static interface: the shimmer resolves to plain ink, the pulse stops, and
+ * panels open instantly. Nothing becomes unreachable or unreadable.
+ */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .shimmer-text,
+  .skeleton,
+  .pulse-dot {
+    animation: none !important;
+  }
+  .shimmer-text {
+    background-image: none;
+    color: var(--app-ink);
+  }
+  .collapse-grid,
+  body {
+    transition-duration: 1ms !important;
+  }
 }
