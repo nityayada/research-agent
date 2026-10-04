@@ -22,6 +22,7 @@ fake) analysis status.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from openai import (
 from research_agent.config.settings import settings
 from research_agent.llm.client import LLMClient, LLMDegradedError
 from research_agent.models.schemas import FailureCategory
+from research_agent.storage import db as store
 
 _log = logging.getLogger(__name__)
 
@@ -51,14 +53,22 @@ _RETIRED_HINTS = (
     "does not exist",
     "no longer supported",
 )
+# Daily-budget exhaustion only, and only on a phrase that means the *budget*.
+# Groq appends "Need more tokens? Upgrade to Dev Tier today at
+# .../settings/billing" to essentially every token-related error -- including
+# its per-minute OTPM throttle -- so "billing" cannot distinguish a spent
+# budget from a minute that resets in seconds, and neither can "rate limit
+# reached for model". Keying on "billing" classified the minute bucket as an
+# exhausted quota, which permanently set the model aside and emptied the themes
+# and overview of an otherwise healthy run. A real daily cap still says
+# "tokens per day" / "per day" / "tpd"; the 413 oversize case is caught earlier
+# by _CONTEXT_HINTS.
 _QUOTA_HINTS = (
     "insufficient_quota",
     "tokens per day",
     "per day",
     "tpd",
     "quota exceeded",
-    "billing",
-    "rate limit reached for model",  # Groq per-model daily caps read as 429s
 )
 _CONTEXT_HINTS = (
     "context length",
@@ -68,6 +78,14 @@ _CONTEXT_HINTS = (
     "token limit",
     "context_length",
     "reduce the length",
+    # Groq on_demand returns HTTP 413 "Request too large for model <m> on
+    # tokens per minute (TPM): Limit <n>, Requested <m+1>" when a single
+    # request exceeds the per-request token budget. That is an oversized
+    # *prompt*, not a spent quota — the fix is to shrink and retry, never to
+    # drain the model chain. Matched before the quota hints because the 413
+    # body also mentions "/settings/billing".
+    "request too large",
+    "reduce your message size",
 )
 _MALFORMED_HINTS = (
     "jsondecodeerror",
@@ -76,6 +94,24 @@ _MALFORMED_HINTS = (
     "expecting value",
     "unterminated string",
 )
+
+# How long a model stays set aside after a refusal whose cause clears on its
+# own. Groq's per-minute OTPM bucket resets within ~60s, so that is the wait
+# that matches the actual cause. Everything not listed here is permanent for the
+# run: auth/config and a retired model do not recover mid-run.
+#
+# CONTEXT_LENGTH is on this list even though an oversized prompt stays
+# oversized. The exclusion is about *this* request: the next stage sends a
+# different, usually smaller prompt, and a permanent exclusion meant one 413 in
+# the extraction stage removed the model for the themes and overview calls that
+# followed ("no LLM models tried"). Within a single call the shrink-and-retry
+# path is unchanged, so an oversized prompt still never loops on itself.
+_COOLDOWN_BY_CATEGORY: dict[FailureCategory, float] = {
+    FailureCategory.RATE_LIMITED: 60.0,
+    FailureCategory.TIMEOUT: 60.0,
+    FailureCategory.PROVIDER_UNAVAILABLE: 30.0,
+    FailureCategory.CONTEXT_LENGTH: 60.0,
+}
 
 
 def classify_failure(exc: Exception) -> FailureCategory:
@@ -98,10 +134,10 @@ def classify_failure(exc: Exception) -> FailureCategory:
         return FailureCategory.AUTH_OR_CONFIG
     if isinstance(exc, NotFoundError) or any(h in msg for h in _RETIRED_HINTS):
         return FailureCategory.RETIRED_MODEL
-    if any(h in msg for h in _QUOTA_HINTS):
-        return FailureCategory.QUOTA_EXHAUSTED
     if any(h in msg for h in _CONTEXT_HINTS):
         return FailureCategory.CONTEXT_LENGTH
+    if any(h in msg for h in _QUOTA_HINTS):
+        return FailureCategory.QUOTA_EXHAUSTED
     if any(h in msg for h in _MALFORMED_HINTS):
         return FailureCategory.MALFORMED_JSON
     if isinstance(exc, RateLimitError):
@@ -138,14 +174,59 @@ class LLMAllModelsFailed(RuntimeError):
         summary = "; ".join(f"{a['provider']}/{a['model']}: {a['category']}" for a in attempts)
         super().__init__(f"all LLM models failed ({summary})" if summary else "no LLM models tried")
 
-
 def _split_models(value: str | None) -> list[str]:
     return [m.strip() for m in (value or "").split(",") if m.strip()]
 
 
+def _input_chars(messages: list[dict[str, str]]) -> int:
+    return sum(len(str(m.get("content") or "")) for m in messages)
+
+
+def _output_chars(result) -> int:
+    try:
+        return len(json.dumps(result, default=str))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def _log_call(
+    status: str,
+    stage: str,
+    paper_id: str | None,
+    provider: str | None,
+    model: str | None,
+    latency_ms: int | None,
+    attempts: int,
+    category: str | None = None,
+    input_chars: int | None = None,
+    output_chars: int | None = None,
+) -> None:
+    """Persist one LLM-call observability row off the event loop. Never raises
+    (a logging hiccup must not fail the LLM request it reports)."""
+    try:
+        await asyncio.to_thread(
+            store.record_llm_call,
+            stage=stage,
+            status=status,
+            paper_id=paper_id,
+            provider=provider,
+            model=model,
+            failure_category=category,
+            attempts=attempts,
+            latency_ms=latency_ms,
+            input_chars=input_chars,
+            output_chars=output_chars,
+        )
+    except Exception:  # noqa: BLE001
+        _log.debug("LLM call logging skipped (best-effort)")
+
+
 def default_providers_from_settings() -> list[ProviderSpec]:
     """Primary provider + same-account fallbacks, then the optional second
-    provider (skipped entirely when its key is blank)."""
+    provider (skipped entirely when its key is blank). A bare
+    OPENROUTER_API_KEY sets OpenRouter as the failure-over provider — a spent
+    same-account quota is only fixed by a *different* key, not another model
+    id on Groq, so this gives real provider-level fallback."""
     primary_models = [settings.LLM_MODEL, *_split_models(settings.LLM_FALLBACK_MODELS)]
     seen: set[str] = set()
     primary_models = [m for m in primary_models if m and not (m in seen or seen.add(m))]
@@ -165,6 +246,16 @@ def default_providers_from_settings() -> list[ProviderSpec]:
                 base_url=settings.LLM_SECONDARY_BASE_URL,
                 api_key=settings.LLM_SECONDARY_API_KEY,
                 models=_split_models(settings.LLM_SECONDARY_MODELS),
+                reasoning_effort=settings.LLM_REASONING_EFFORT,
+            )
+        )
+    elif settings.OPENROUTER_API_KEY:
+        providers.append(
+            ProviderSpec(
+                name="openrouter",
+                base_url=settings.LLM_OPENROUTER_BASE_URL,
+                api_key=settings.OPENROUTER_API_KEY,
+                models=_split_models(settings.LLM_OPENROUTER_MODELS),
                 reasoning_effort=settings.LLM_REASONING_EFFORT,
             )
         )
@@ -189,14 +280,39 @@ class LLMRouter:
                 reasoning_effort=spec.reasoning_effort,
             )
         )
-        self._ineligible: set[tuple[str, str]] = set()
+        self._ineligible: dict[tuple[str, str], float | None] = {}
+        # Why each model is currently set aside, so an empty chain can say so.
+        self._exclusion_reason: dict[tuple[str, str], str] = {}
         self.max_transient_retries = max_transient_retries
 
     def reset(self) -> None:
         """New run: every model is eligible again."""
         self._ineligible.clear()
+        self._exclusion_reason.clear()
+
+    def _mark_ineligible(self, key: tuple[str, str], category: FailureCategory) -> None:
+        """Set a model aside -- for a cooldown when the cause may clear itself.
+
+        Auth/config and retired-model failures are permanent, but a rate limit,
+        a timeout, or an unavailable provider is not: the window resets in
+        seconds. A flat permanent set turned a single minute-bucket throttle
+        inside a run into permanent failure for every stage scheduled after it,
+        which is how one run produced eight analysed papers and then no themes,
+        no relationships, and no overview ("no LLM models tried").
+        """
+        cooldown = _COOLDOWN_BY_CATEGORY.get(category)
+        self._exclusion_reason[key] = category.value
+        if cooldown is None:
+            self._ineligible[key] = None
+        else:
+            self._ineligible[key] = time.monotonic() + cooldown
 
     def eligible(self) -> list[tuple[ProviderSpec, str]]:
+        now = time.monotonic()
+        for key in [k for k, until in self._ineligible.items() if until is not None and until <= now]:
+            del self._ineligible[key]
+            self._exclusion_reason.pop(key, None)
+            _log.info("router: %s/%s eligible again after cooldown", *key)
         out: list[tuple[ProviderSpec, str]] = []
         for spec in self.providers:
             if not spec.configured:
@@ -206,6 +322,24 @@ class LLMRouter:
                 if (spec.name, model) not in self._ineligible:
                     out.append((spec, model))
         return out
+
+    def _empty_chain_attempts(self) -> list[dict]:
+        """Say why the chain is empty instead of reporting zero models tried.
+
+        "no LLM models tried" was indistinguishable from "no models are
+        configured", so a run whose models were all cooling off read as a
+        misconfiguration. When every model is set aside, the categories that
+        set them aside are the actual diagnosis.
+        """
+        return [
+            {
+                "provider": name,
+                "model": model,
+                "category": self._exclusion_reason.get((name, model), "excluded"),
+                "error": "every configured model is currently set aside",
+            }
+            for name, model in self._ineligible
+        ]
 
     async def complete_json(
         self,
@@ -235,7 +369,7 @@ class LLMRouter:
                     ]
                 )
         if not candidates:
-            raise LLMAllModelsFailed([])
+            raise LLMAllModelsFailed(self._empty_chain_attempts())
         tag = f"{stage}:{paper_id}" if paper_id else stage or "llm"
 
         attempts_log: list[dict] = []
@@ -247,6 +381,7 @@ class LLMRouter:
             while True:
                 started = time.monotonic()
                 tries += 1
+                input_chars = _input_chars(messages)
                 try:
                     result = await client.complete_json(
                         messages,
@@ -275,15 +410,26 @@ class LLMRouter:
                         str(exc)[:160],
                     )
                     action = self._action_for(category, transient_tries)
+                    latency = int((time.monotonic() - started) * 1000)
                     if action == "next":
-                        self._ineligible.add((spec.name, model))
+                        self._mark_ineligible((spec.name, model), category)
+                        await _log_call(
+                            "failed", stage, paper_id, spec.name, model,
+                            latency, tries, category=category.value,
+                            input_chars=input_chars,
+                        )
                         break
                     if action == "shrink":
                         if on_context_length is not None and not shrunk:
                             messages = on_context_length(messages)
                             shrunk = True
                             continue
-                        self._ineligible.add((spec.name, model))
+                        self._mark_ineligible((spec.name, model), category)
+                        await _log_call(
+                            "failed", stage, paper_id, spec.name, model,
+                            latency, tries, category=category.value,
+                            input_chars=input_chars,
+                        )
                         break
                     transient_tries += 1
                     await asyncio.sleep(min(2**transient_tries, 20))
@@ -296,6 +442,10 @@ class LLMRouter:
                     model,
                     latency_ms,
                     tries,
+                )
+                await _log_call(
+                    "success", stage, paper_id, spec.name, model, latency_ms,
+                    tries, input_chars=input_chars, output_chars=_output_chars(result),
                 )
                 return result, {
                     "provider": spec.name,
@@ -337,7 +487,7 @@ class LLMRouter:
         """Plain completion across the chain. Returns (text, provenance)."""
         candidates = self.eligible()
         if not candidates:
-            raise LLMAllModelsFailed([])
+            raise LLMAllModelsFailed(self._empty_chain_attempts())
         tag = f"{stage}:{paper_id}" if paper_id else stage or "llm"
         attempts_log: list[dict] = []
         for spec, model in candidates:
@@ -345,6 +495,7 @@ class LLMRouter:
             transient_tries = 0
             while True:
                 started = time.monotonic()
+                input_chars = _input_chars(messages)
                 try:
                     text = await client.complete_text(
                         messages,
@@ -364,18 +515,34 @@ class LLMRouter:
                         }
                     )
                     action = self._action_for(category, transient_tries)
+                    latency = int((time.monotonic() - started) * 1000)
                     if action == "next":
-                        self._ineligible.add((spec.name, model))
+                        self._mark_ineligible((spec.name, model), category)
+                        await _log_call(
+                            "failed", stage, paper_id, spec.name, model,
+                            latency, transient_tries + 1, category=category.value,
+                            input_chars=input_chars,
+                        )
                         break
                     # complete_text has no shrink callback: treat as next.
                     if action == "shrink":
-                        self._ineligible.add((spec.name, model))
+                        self._mark_ineligible((spec.name, model), category)
+                        await _log_call(
+                            "failed", stage, paper_id, spec.name, model,
+                            latency, transient_tries + 1, category=category.value,
+                            input_chars=input_chars,
+                        )
                         break
                     transient_tries += 1
                     await asyncio.sleep(min(2**transient_tries, 20))
                     continue
                 latency_ms = int((time.monotonic() - started) * 1000)
                 _log.info("%s | %s/%s ok in %dms", tag, spec.name, model, latency_ms)
+                await _log_call(
+                    "success", stage, paper_id, spec.name, model, latency_ms,
+                    transient_tries + 1, input_chars=input_chars,
+                    output_chars=_output_chars(text),
+                )
                 return text, {
                     "provider": spec.name,
                     "model": model,
@@ -449,7 +616,7 @@ def get_router() -> LLMRouter:
     """Process-wide router (eligibility is per-run; reset each run)."""
     global _ROUTER
     if _ROUTER is None:
-        _ROUTER = LLMRouter()
+        _ROUTER = LLMRouter(max_transient_retries=settings.LLM_MAX_TRANSIENT_RETRIES)
     return _ROUTER
 
 

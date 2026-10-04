@@ -378,6 +378,43 @@ async def test_process_paper():
 
 
 @pytest.mark.asyncio
+async def test_process_paper_mirrors_disk_cache_hit_into_sqlite():
+    """A paper served from the on-disk parsed cache must still land in the
+    durable store: papers.full_text is what the evidence harness verifies
+    quotes against, so an empty column would silently disable that check."""
+    from research_agent.storage import db as store
+
+    paper = PaperMetadata(
+        paper_id="1706.03762",
+        title="Attention Is All You Need",
+        authors=["Author"],
+        abstract="Test abstract.",
+        pdf_url="https://arxiv.org/pdf/1706.03762.pdf",
+    )
+    save_parsed_cache(
+        paper.paper_id,
+        {
+            "text": "Full text content here with enough characters to pass quality.",
+            "page_texts": ["Page text."],
+            "sections": [{"title": "Abstract", "content": "...", "page": 1}],
+            "page_count": 1,
+            "pdf_sha256": "abc123",
+            "extractor_version": EXTRACTOR_VERSION,
+        },
+    )
+    with patch(
+        "research_agent.extraction.pdf_processor.download_pdf"
+    ) as mock_dl:
+        result = process_paper(paper)
+    assert result["cached"] is True
+    mock_dl.assert_not_called()
+    with store.session_scope() as session:
+        row = session.query(store.PaperModel).filter_by(paper_id="1706.03762").one()
+        assert "Full text content" in row.full_text
+        assert row.extractor_version == EXTRACTOR_VERSION
+
+
+@pytest.mark.asyncio
 async def test_process_paper_ocr_fallback():
     paper = PaperMetadata(
         paper_id="1",

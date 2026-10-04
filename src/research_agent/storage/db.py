@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from hashlib import sha256
 
 from sqlalchemy import (
     Boolean,
@@ -37,8 +39,12 @@ Base = declarative_base()
 # Version of the analysis schema/prompt that produced a stored insight. A
 # retry reuses a stored analysis only when both match the current code, so
 # bumping either forces re-analysis from the stored text (no re-download).
-ANALYSIS_SCHEMA_VERSION = "1"
-ANALYSIS_PROMPT_VERSION = "1"
+# "2" added structured architecture_components extraction for every insight.
+# "3" added the architecture graph (nodes + directed edges) and component
+# chunk_id provenance, and started feeding stored figure OCR text to the
+# extraction prompt.
+ANALYSIS_SCHEMA_VERSION = "3"
+ANALYSIS_PROMPT_VERSION = "3"
 
 
 class RunModel(Base):
@@ -74,6 +80,8 @@ class PaperModel(Base):
     llm_relevance = Column(Float)
     llm_role = Column(String)
     llm_reason = Column(Text)
+    selection_reason_json = Column(Text, nullable=True)
+    selection_signals_json = Column(Text, nullable=True)
     fetched_at = Column(DateTime, default=datetime.utcnow)
     # --- extraction provenance (the reusable source of truth) ---
     full_text = Column(Text, default="")
@@ -111,6 +119,55 @@ class PaperChunkModel(Base):
     text = Column(Text, default="")
 
 
+class PaperFigureModel(Base):
+    """One detected figure with its caption and OCR'd text.
+
+    Figures are the only evidence source that lives outside the PDF text
+    layer: a diagram's block labels ("Add & Norm", "Positional Encoding") are
+    drawn as pixels, so ``page_texts`` cannot verify them. Persisting the OCR
+    text separately is what lets the evidence harness accept a figure-derived
+    quote as *supported by the figure* instead of mislabelling it fabricated.
+
+    ``image_path`` is reserved for a future renderer and stays NULL in v1 — the
+    pipeline never keeps figure pixels, and the API must not ship them.
+    """
+
+    __tablename__ = "paper_figures"
+    __table_args__ = (UniqueConstraint("paper_id", "figure_key", name="uq_paper_figure"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    paper_id = Column(String, nullable=False, index=True)
+    # Stable within a paper ("figure_1", or "p3:vector:0" when the figure is
+    # never captioned) so a node can cite the exact record it came from.
+    figure_key = Column(String, nullable=False)
+    figure_number = Column(Integer, nullable=True)
+    page = Column(Integer, default=1)
+    caption = Column(Text, default="")
+    # "raster" | "vector"
+    source_kind = Column(String, default="raster")
+    bbox_json = Column(Text, default="[]")
+    # Text lifted straight out of the PDF text layer inside the figure region
+    # (vector diagrams) — verbatim and therefore text-verifiable.
+    text_text = Column(Text, default="")
+    # Tesseract output for raster regions only. Never treated as proof of
+    # topology: it is a bag of labels with no arrows.
+    ocr_text = Column(Text, default="")
+    ocr_engine = Column(String, nullable=True)
+    # Labels read off the rendered crop by a vision model, for figures whose
+    # labels exist only as pixels. Verified by the same path as OCR, so it can
+    # support a component but never an edge.
+    vision_text = Column(Text, default="")
+    vision_status = Column(String, default="skipped")
+    vision_model = Column(String, nullable=True)
+    vision_error = Column(Text, nullable=True)
+    # "ok" | "skipped" | "failed"
+    ocr_status = Column(String, default="skipped")
+    ocr_error = Column(Text, nullable=True)
+    image_path = Column(String, nullable=True)
+    content_hash = Column(String, nullable=True)
+    extractor_version = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class PaperInsightModel(Base):
     __tablename__ = "paper_insights"
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -122,6 +179,11 @@ class PaperInsightModel(Base):
     key_idea = Column(Text, default="")
     method = Column(Text, default="")
     architecture = Column(Text, default="")
+    architecture_components = Column(Text, default="[]")
+    # Structured node/edge graph. Stored separately from the prose "architecture"
+    # string so the frontend can draw real connections instead of guessing an
+    # arrow order out of a sentence.
+    architecture_graph = Column(Text, default="")
     datasets = Column(Text, default="[]")
     baselines = Column(Text, default="[]")
     metrics = Column(Text, default="[]")
@@ -129,10 +191,15 @@ class PaperInsightModel(Base):
     main_contribution = Column(Text, default="[]")
     limitations = Column(Text, default="[]")
     assumptions = Column(Text, default="[]")
+    # Author-stated future work. Empty list = the paper states none.
+    future_work = Column(Text, default="[]")
     research_area = Column(Text, default="[]")
     related_concepts = Column(Text, default="[]")
     paper_role = Column(String)
     evidence = Column(Text, default="[]")
+    why_selected = Column(Text, nullable=True)
+    selection_reason_json = Column(Text, nullable=True)
+    selection_signals_json = Column(Text, nullable=True)
     # --- analysis provenance ---
     status = Column(String, default="analysis_complete")
     source_scope = Column(String, default="full_text")
@@ -154,6 +221,27 @@ class LLMCallLogModel(Base):
     failure_category = Column(String, nullable=True)
     attempts = Column(Integer, default=1)
     latency_ms = Column(Integer, nullable=True)
+    input_chars = Column(Integer, nullable=True)
+    output_chars = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class LLMResultCacheModel(Base):
+    """DB-backed cache of LLM results (analyses + cheap classification).
+
+    One row per (task, paper, content hash, prompt, schema, model, provider)
+    key so a repeat run reuses a stored result ONLY when every factor matches
+    — bumping a prompt/schema version or switching providers/models forces a
+    fresh call. The DB is the single source of truth: no second cache store.
+    """
+
+    __tablename__ = "llm_result_cache"
+    cache_key = Column(String, primary_key=True)
+    task = Column(String, nullable=False)
+    paper_id = Column(String, nullable=True, index=True)
+    result_json = Column(Text, nullable=False)
+    model = Column(String, nullable=True)
+    provider = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -189,6 +277,59 @@ def session_scope():
 def init_db() -> None:
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
+    _migrate_additive_columns(engine)
+
+
+def _migrate_additive_columns(engine) -> None:
+    """Apply additive column changes to pre-existing SQLite databases.
+
+    ``create_all`` only creates missing tables — it never ALTERs an existing
+    one, so columns added after a table shipped (e.g. input/output sizes on
+    llm_call_log, architecture_components on paper_insights) must be added
+    explicitly or every row insert silently fails. Best-effort: a migration
+    hiccup must not stop startup.
+    """
+    additions: dict[str, dict[str, str]] = {
+        "llm_call_log": {
+            "input_chars": "INTEGER",
+            "output_chars": "INTEGER",
+        },
+        "papers": {
+            "selection_reason_json": "TEXT",
+            "selection_signals_json": "TEXT",
+        },
+        "paper_insights": {
+            "why_selected": "TEXT",
+            "selection_reason_json": "TEXT",
+            "selection_signals_json": "TEXT",
+            "architecture_components": "TEXT",
+            "architecture_graph": "TEXT",
+            "future_work": "TEXT",
+        },
+        "paper_figures": {
+            "vision_text": "TEXT",
+            "vision_status": "TEXT",
+            "vision_model": "TEXT",
+            "vision_error": "TEXT",
+        },
+    }
+    try:
+        from sqlalchemy import inspect
+
+        inspector = inspect(engine)
+        for table, columns in additions.items():
+            if table not in inspector.get_table_names():
+                continue
+            existing = {c["name"] for c in inspector.get_columns(table)}
+            missing = {name: ddl for name, ddl in columns.items() if name not in existing}
+            if not missing:
+                continue
+            with engine.begin() as conn:
+                for name, ddl in missing.items():
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            _log.info("%s migration added columns: %s", table, ", ".join(missing))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("additive migration skipped: %s", exc)
 
 
 def _now_iso() -> str:
@@ -234,7 +375,121 @@ def save_extraction(
                 text=chunk.get("text", "") or "",
             )
         )
+    # Figures are a separate table: they carry evidence that page_texts cannot
+    # verify, so they must be loadable on their own. Always written, even when
+    # the list is empty — a re-parse that finds no figures must clear the rows a
+    # previous parse stored, or stale OCR text would keep vouching for claims.
+    save_figures(
+        session, paper_id, parsed.get("figures") or [], extractor_version, content_hash=row.content_hash
+    )
     session.flush()
+
+
+def save_figures(
+    session,
+    paper_id: str,
+    figures: list[dict],
+    extractor_version: str,
+    content_hash: str | None = None,
+) -> None:
+    """Replace a paper's stored figures.
+
+    Figure data is additive to the extraction: a paper with zero detected
+    figures stores zero rows, and a caller that never found figures simply
+    doesn't call this. Replacing wholesale keeps a re-parse from leaving stale
+    figure rows behind.
+    """
+    session.query(PaperFigureModel).filter_by(paper_id=paper_id).delete()
+    for index, figure in enumerate(figures or []):
+        if not isinstance(figure, dict):
+            continue
+        figure_key = str(figure.get("figure_key") or f"p{figure.get('page', 1) or 1}:{index}")
+        bbox = figure.get("bbox")
+        try:
+            bbox_json = json.dumps([round(float(v), 2) for v in bbox]) if bbox else "[]"
+        except (TypeError, ValueError):
+            bbox_json = "[]"
+        session.add(
+            PaperFigureModel(
+                paper_id=paper_id,
+                figure_key=figure_key,
+                figure_number=_coerce_int(figure.get("figure_number")),
+                page=_coerce_int(figure.get("page")) or 1,
+                caption=str(figure.get("caption") or ""),
+                source_kind=str(figure.get("source_kind") or "raster"),
+                bbox_json=bbox_json,
+                text_text=str(figure.get("text_text") or ""),
+                ocr_text=str(figure.get("ocr_text") or ""),
+                ocr_engine=figure.get("ocr_engine"),
+                ocr_status=str(figure.get("ocr_status") or "skipped"),
+                ocr_error=(str(figure["ocr_error"])[:500] if figure.get("ocr_error") else None),
+                vision_text=str(figure.get("vision_text") or ""),
+                vision_status=str(figure.get("vision_status") or "skipped"),
+                vision_model=figure.get("vision_model"),
+                vision_error=(
+                    str(figure["vision_error"])[:500] if figure.get("vision_error") else None
+                ),
+                image_path=figure.get("image_path"),
+                # Every figure is tied to the paper content that produced it, so
+                # a figure can never outlive the PDF version it was read from.
+                content_hash=figure.get("content_hash") or content_hash,
+                extractor_version=extractor_version,
+            )
+        )
+    session.flush()
+
+
+def _coerce_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_figures(session, paper_id: str) -> list[dict]:
+    """Return a paper's stored figures in document order.
+
+    Unlike the extraction loader this never returns None — "no figures" is an
+    honest empty list, and callers (extraction context, evidence harness) must
+    keep working on a text-only paper.
+    """
+    rows = (
+        session.query(PaperFigureModel)
+        .filter_by(paper_id=paper_id)
+        .order_by(PaperFigureModel.page, PaperFigureModel.id)
+        .all()
+    )
+    figures: list[dict] = []
+    for row in rows:
+        try:
+            bbox = json.loads(row.bbox_json or "[]")
+        except ValueError:
+            bbox = []
+        figures.append(
+            {
+                "figure_key": row.figure_key,
+                "figure_number": row.figure_number,
+                "page": row.page,
+                "caption": row.caption or "",
+                "source_kind": row.source_kind or "raster",
+                "bbox": bbox if isinstance(bbox, list) else [],
+                "text_text": row.text_text or "",
+                "ocr_text": row.ocr_text or "",
+                "ocr_engine": row.ocr_engine,
+                "ocr_status": row.ocr_status or "skipped",
+                "ocr_error": row.ocr_error,
+                "vision_text": row.vision_text or "",
+                "vision_status": row.vision_status or "skipped",
+                "vision_model": row.vision_model,
+                # Carried so a caller can tell which PDF version a figure came
+                # from and which parser produced it. Deliberately no image bytes:
+                # a stored figure is text, and image_path stays nullable.
+                "image_path": row.image_path,
+                "content_hash": row.content_hash,
+                "extractor_version": row.extractor_version,
+            }
+        )
+    return figures
 
 
 def load_extraction(session, paper_id: str, extractor_version: str) -> dict | None:
@@ -261,6 +516,7 @@ def load_extraction(session, paper_id: str, extractor_version: str) -> dict | No
         "text": row.full_text,
         "page_texts": page_texts,
         "sections": sections,
+        "figures": load_figures(session, paper_id),
         "chunks": [
             {
                 "chunk_id": c.chunk_id,
@@ -300,10 +556,15 @@ def import_parsed_json(
     return True
 
 
-def save_analysis(session, insight) -> None:
+def save_analysis(session, insight, *, attempt: bool = True) -> None:
     """Persist a validated (or failed-status) PaperInsight and roll its state
     into the parent paper row. ``insight`` is a PaperInsight pydantic model;
-    failed records persist too — that is how retries know what to redo."""
+    failed records persist too — that is how retries know what to redo.
+
+    ``attempt=False`` marks an amendment of an already-counted analysis (e.g.
+    selection metadata annotated after extraction) so retry_count keeps
+    counting real analysis attempts instead of storage writes.
+    """
     from research_agent.models.schemas import PaperAnalysisStatus
 
     row = session.query(PaperInsightModel).filter_by(paper_id=insight.paper_id).one_or_none()
@@ -317,17 +578,40 @@ def save_analysis(session, insight) -> None:
     row.key_idea = insight.key_idea or ""
     row.method = insight.method or ""
     row.architecture = insight.architecture or ""
+    row.architecture_components = json.dumps(
+        [c.model_dump(mode="json") for c in (insight.architecture_components or [])]
+    )
+    # A graph is optional: "no graph for this paper" is an honest state, stored
+    # as NULL rather than a graph of zero nodes. model_dump(mode="json") is
+    # required — the raw pydantic model is not JSON-serializable.
+    row.architecture_graph = (
+        json.dumps(insight.architecture_graph.model_dump(mode="json"))
+        if insight.architecture_graph is not None
+        else None
+    )
     row.datasets = json.dumps(list(insight.datasets or []))
     row.baselines = json.dumps(list(insight.baselines or []))
     row.metrics = json.dumps(list(insight.metrics or []))
     row.results = json.dumps(list(insight.results or []))
     row.main_contribution = json.dumps(list(insight.main_contribution or []))
     row.limitations = json.dumps(list(insight.limitations or []))
+    row.future_work = json.dumps(list(insight.future_work or []))
     row.assumptions = json.dumps(list(insight.assumptions or []))
     row.research_area = json.dumps(list(insight.research_area or []))
     row.related_concepts = json.dumps(list(insight.related_concepts or []))
     row.paper_role = insight.paper_role.value if insight.paper_role else None
     row.evidence = json.dumps([e.model_dump(mode="json") for e in (insight.evidence or [])])
+    row.why_selected = insight.why_selected
+    row.selection_reason_json = (
+        json.dumps(insight.selection_reason.model_dump(mode="json"))
+        if insight.selection_reason is not None
+        else None
+    )
+    row.selection_signals_json = (
+        json.dumps(insight.selection_signals.model_dump(mode="json"))
+        if insight.selection_signals is not None
+        else None
+    )
     status = insight.status
     if isinstance(status, PaperAnalysisStatus):
         row.status = status.value
@@ -353,8 +637,137 @@ def save_analysis(session, insight) -> None:
     paper.analyzed_at = row.analyzed_at
     paper.analysis_schema_version = row.schema_version
     paper.analysis_prompt_version = row.prompt_version
-    paper.retry_count = (paper.retry_count or 0) + 1
+    if attempt:
+        paper.retry_count = (paper.retry_count or 0) + 1
+    paper.selection_reason_json = row.selection_reason_json
+    paper.selection_signals_json = row.selection_signals_json
     session.flush()
+
+
+def _load_json_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return []
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def load_analysis(session, paper_id: str):
+    """Reconstruct a stored PaperInsight from its row, or None.
+
+    Records written by older code generations (missing newer columns) load
+    with honest defaults — e.g. no architecture_components — never an error.
+    """
+    from research_agent.models.schemas import (
+        ArchitectureComponent,
+        ArchitectureGraph,
+        Evidence,
+        PaperAnalysisStatus,
+        PaperInsight,
+        PaperRole,
+        SelectionReason,
+        SelectionSignals,
+    )
+
+    row = session.query(PaperInsightModel).filter_by(paper_id=paper_id).one_or_none()
+    if row is None:
+        return None
+    paper_role = None
+    if row.paper_role:
+        try:
+            paper_role = PaperRole(row.paper_role)
+        except ValueError:
+            paper_role = None
+    status = PaperAnalysisStatus.ANALYSIS_COMPLETE
+    if row.status:
+        try:
+            status = PaperAnalysisStatus(row.status)
+        except ValueError:
+            status = PaperAnalysisStatus.ANALYSIS_COMPLETE
+    evidence: list[Evidence] = []
+    components: list[ArchitectureComponent] = []
+    if row.evidence:
+        try:
+            evidence = [
+                Evidence(**entry)
+                for entry in json.loads(row.evidence)
+                if isinstance(entry, dict)
+            ]
+        except (ValueError, TypeError):
+            evidence = []
+    if row.architecture_components:
+        try:
+            components = [
+                ArchitectureComponent(**entry)
+                for entry in json.loads(row.architecture_components)
+                if isinstance(entry, dict)
+            ]
+        except (ValueError, TypeError):
+            components = []
+    graph: ArchitectureGraph | None = None
+    if row.architecture_graph:
+        try:
+            parsed_graph = json.loads(row.architecture_graph)
+        except (ValueError, TypeError):
+            parsed_graph = None
+        if isinstance(parsed_graph, dict):
+            try:
+                graph = ArchitectureGraph.model_validate(parsed_graph)
+            except Exception:  # noqa: BLE001
+                # A stored graph that no longer validates is dropped, never
+                # partially trusted — the frontend must not draw edges whose
+                # endpoints it cannot resolve.
+                graph = None
+    selection_reason = None
+    if row.selection_reason_json:
+        try:
+            selection_reason = SelectionReason.model_validate(json.loads(row.selection_reason_json))
+        except (ValueError, TypeError):
+            selection_reason = None
+    selection_signals = None
+    if row.selection_signals_json:
+        try:
+            selection_signals = SelectionSignals.model_validate(
+                json.loads(row.selection_signals_json)
+            )
+        except (ValueError, TypeError):
+            selection_signals = None
+    return PaperInsight(
+        paper_id=row.paper_id,
+        title=row.title,
+        year=row.year,
+        problem=row.problem or "",
+        research_question=row.research_question or "",
+        key_idea=row.key_idea or "",
+        method=row.method or "",
+        architecture=row.architecture or "",
+        architecture_components=components,
+        architecture_graph=graph,
+        datasets=_load_json_list(row.datasets),
+        baselines=_load_json_list(row.baselines),
+        metrics=_load_json_list(row.metrics),
+        results=_load_json_list(row.results),
+        main_contribution=_load_json_list(row.main_contribution),
+        limitations=_load_json_list(row.limitations),
+        future_work=_load_json_list(getattr(row, "future_work", None) or "[]"),
+        assumptions=_load_json_list(row.assumptions),
+        research_area=_load_json_list(row.research_area),
+        related_concepts=_load_json_list(row.related_concepts),
+        paper_role=paper_role,
+        evidence=evidence,
+        status=status,
+        source_scope=("abstract_only" if row.source_scope == "abstract_only" else "full_text"),
+        model=row.model,
+        provider=row.provider,
+        analyzed_at=row.analyzed_at,
+        schema_version=row.schema_version,
+        prompt_version=row.prompt_version,
+        why_selected=row.why_selected,
+        selection_reason=selection_reason,
+        selection_signals=selection_signals,
+    )
 
 
 def log_llm_call(
@@ -367,6 +780,8 @@ def log_llm_call(
     failure_category: str | None = None,
     attempts: int = 1,
     latency_ms: int | None = None,
+    input_chars: int | None = None,
+    output_chars: int | None = None,
 ) -> None:
     """Append one LLM-call observability row (paper, stage, model, outcome)."""
     session.add(
@@ -379,6 +794,150 @@ def log_llm_call(
             failure_category=failure_category,
             attempts=attempts,
             latency_ms=latency_ms,
+            input_chars=input_chars,
+            output_chars=output_chars,
         )
     )
     session.flush()
+
+
+# Serializes SQLite writes coming from concurrent pipeline coroutines (the
+# router logs per request, several papers in flight at once) — SQLite only
+# allows one writer.
+_LLM_LOG_LOCK = threading.Lock()
+
+
+def record_llm_call(
+    stage: str,
+    status: str,
+    paper_id: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    failure_category: str | None = None,
+    attempts: int = 1,
+    latency_ms: int | None = None,
+    input_chars: int | None = None,
+    output_chars: int | None = None,
+) -> None:
+    """Log an LLM call from anywhere without a caller-owned session.
+
+    Opens its own short session under a write lock. Observability is
+    best-effort: a logging failure must never fail the pipeline, so any error
+    is swallowed (a pipeline failure path still needs to raise its own error).
+    """
+    try:
+        with _LLM_LOG_LOCK, session_scope() as session:
+            log_llm_call(
+                session,
+                stage=stage,
+                status=status,
+                paper_id=paper_id,
+                provider=provider,
+                model=model,
+                failure_category=failure_category,
+                attempts=attempts,
+                latency_ms=latency_ms,
+                input_chars=input_chars,
+                output_chars=output_chars,
+            )
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("fell back to no-op: llm_call_log write failed: %s", exc)
+
+
+def list_llm_calls(limit: int = 100) -> list[dict]:
+    """Most-recent LLM call log rows (newest first) for observability."""
+    try:
+        with session_scope() as session:
+            rows = (
+                session.query(LLMCallLogModel)
+                .order_by(LLMCallLogModel.id.desc())
+                .limit(max(1, min(limit, 1000)))
+                .all()
+            )
+            return [
+                {
+                    "id": row.id,
+                    "paper_id": row.paper_id,
+                    "stage": row.stage,
+                    "provider": row.provider,
+                    "model": row.model,
+                    "status": row.status,
+                    "failure_category": row.failure_category,
+                    "attempts": row.attempts,
+                    "latency_ms": row.latency_ms,
+                    "input_chars": row.input_chars,
+                    "output_chars": row.output_chars,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("list_llm_calls failed: %s", exc)
+        return []
+
+
+def result_cache_key(
+    task: str,
+    *,
+    paper_id: str | None = None,
+    content_hash: str | None = None,
+    prompt_version: str | None = None,
+    schema_version: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
+    extra: str | None = None,
+) -> str:
+    """Deterministic cache key: task + paper/content + prompt + schema +
+    model + provider (see LLMResultCacheModel docstring)."""
+    parts = [task, paper_id or "", content_hash or "", prompt_version or "",
+             schema_version or "", model or "", provider or "", extra or ""]
+    return sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+
+def get_cached_result(cache_key: str) -> dict | None:
+    """Return the stored JSON result for a cache key, or None on miss."""
+    try:
+        with session_scope() as session:
+            row = (
+                session.query(LLMResultCacheModel)
+                .filter_by(cache_key=cache_key)
+                .one_or_none()
+            )
+            if row is None:
+                return None
+            try:
+                return json.loads(row.result_json)
+            except Exception:  # noqa: BLE001
+                _log.warning("cached result %s is not valid JSON; ignoring", cache_key[:12])
+                return None
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("cache read failed: %s", exc)
+        return None
+
+
+def store_cached_result(
+    cache_key: str,
+    task: str,
+    result: dict,
+    paper_id: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
+) -> None:
+    """Upsert one cached LLM result (best-effort, never raises)."""
+    try:
+        with _LLM_LOG_LOCK, session_scope() as session:
+            row = (
+                session.query(LLMResultCacheModel)
+                .filter_by(cache_key=cache_key)
+                .one_or_none()
+            )
+            if row is None:
+                row = LLMResultCacheModel(cache_key=cache_key, task=task)
+                session.add(row)
+            row.result_json = json.dumps(result, default=str)
+            row.paper_id = paper_id
+            row.model = model
+            row.provider = provider
+            session.flush()
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("cache write skipped: %s", exc)

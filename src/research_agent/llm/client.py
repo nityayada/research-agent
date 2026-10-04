@@ -1,5 +1,9 @@
+import asyncio
+import itertools
 import logging
+import time
 from typing import Any
+from urllib.parse import urlparse
 
 from openai import (
     AsyncOpenAI,
@@ -112,13 +116,16 @@ def _note_llm_error(exc: Exception) -> None:
         _DEGRADED = True
         _log.warning("LLM daily token quota exhausted; switching to degraded mode.")
         return
-    # Transient minute-level throttles (OTPM) can pass after a couple of tries,
-    # but a sustained streak means the minute window is gone too.
+    # Minute-level OTPM throttles are transient — the minute window resets
+    # within ~60s and the router applies bounded backoff — so a streak must
+    # NOT degrade the whole run (that produced healthy runs mislabelled
+    # "metadata-only"). Only the daily token budget is genuinely terminal.
     _CONSECUTIVE_RATE_LIMITS += 1
     if _CONSECUTIVE_RATE_LIMITS >= _MAX_CONSECUTIVE_RATE_LIMITS:
-        _DEGRADED = True
         _log.warning(
-            "LLM rate-limited %d× in a row; switching to degraded mode.",
+            "LLM rate-limited %d× in a row (minute OTPM bucket); run stays "
+            "healthy — the router backs off. Not degraded unless the daily "
+            "token quota ('tokens per day') is spent.",
             _CONSECUTIVE_RATE_LIMITS,
         )
 
@@ -151,6 +158,36 @@ def _raise_if_terminal(exc: Exception) -> None:
     reason = _terminal_reason(exc)
     if reason is not None:
         raise LLMDegradedError(reason) from exc
+
+
+# Models that reject ``response_format`` outright, learned once per process.
+# OpenRouter's ``:free`` tiers advertise neither json_schema nor json_object,
+# and the anonymous daily free allowance is only 50 requests -- so rediscovering
+# that per call would spend six rejected requests per structured call and
+# exhaust the whole day's budget on 400s alone.
+_NO_RESPONSE_FORMAT: set[str] = set()
+
+_UNSUPPORTED_FORMAT_MARKERS = (
+    "not support",
+    "unsupported",
+    "does not support",
+    "not allowed",
+    "unrecognized",
+    "unknown",
+    "invalid",
+)
+
+
+def is_response_format_unsupported(exc: Exception) -> bool:
+    """True when the provider refused the request *because of* response_format.
+
+    Deliberately narrow: a 400 that merely mentions the word (e.g. a schema
+    validation complaint) must not disable structured output for the model.
+    """
+    text = str(exc).lower()
+    if not any(t in text for t in ("response_format", "json_schema", "json_object")):
+        return False
+    return any(t in text for t in _UNSUPPORTED_FORMAT_MARKERS)
 
 
 async def check_llm_health() -> tuple[bool, str]:
@@ -204,10 +241,166 @@ def _remember_final_failure(last_error: Exception | None) -> None:
         _log.error("LLM call failed: %s", _LAST_LLM_ERROR)
 
 
+_DEGENERATION_REPEAT_RUN = 4
+# Measured separation on this codebase's real payloads: legitimate structured
+# output (8 relationships, 6 themes, a full extraction) scores 0.022-0.025,
+# while the observed `ellsellsells...` loop scores 0.213-0.222. 0.12 sits in
+# that gap with ~5x margin on both sides.
+_DEGENERATION_MAX_RATIO = 0.12
+_DEGENERATION_CHUNK = 4
+_DEGENERATION_STRIDE = 2
+_DEGENERATION_MIN_CHARS = 80
+
+
+def _max_repeat_ratio(items: list[str]) -> float:
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item] = counts.get(item, 0) + 1
+    return max(counts.values()) / len(items)
+
+
+def _is_degenerate(content: str) -> bool:
+    """True when model output collapsed into a repeated-token loop.
+
+    Reasoning models left to run unbounded occasionally emit text like
+    ``ellsellsellsells where,ellsellsellsells deepellsellsells...``. That is
+    well-formed enough to reach the validator, where every field fails
+    grounding and the whole stage is discarded -- so a runaway generation
+    silently became "no relationships found" instead of "this model failed".
+    Raising here instead makes it an ordinary retryable call failure, so the
+    router falls through to the next model.
+
+    Measured over overlapping character n-grams rather than whitespace tokens,
+    because the loop usually runs *inside* a word and ``ellsells`` never
+    appears twice as a token.
+    """
+    if len(content) < _DEGENERATION_MIN_CHARS:
+        return False
+
+    chunks = [
+        content[i : i + _DEGENERATION_CHUNK]
+        for i in range(0, len(content) - _DEGENERATION_CHUNK, _DEGENERATION_STRIDE)
+    ]
+    if chunks and _max_repeat_ratio(chunks) > _DEGENERATION_MAX_RATIO:
+        return True
+
+    words = content.split()
+    if len(words) < 16 * _DEGENERATION_REPEAT_RUN:
+        return False
+    run = best = 1
+    for prev, word in itertools.pairwise(words):
+        run = run + 1 if word == prev else 1
+        best = max(best, run)
+    return best >= _DEGENERATION_REPEAT_RUN
+
+
+def _extract_json_payload(content: str) -> dict:
+    """Pull the first complete JSON value out of free-form model text.
+
+    This is the last resort for models that support neither json_schema nor
+    json_object -- the ``:free`` OpenRouter tiers, for one, which advertise
+    neither. Matching is done with a depth counter rather than
+    ``find("{") .. rfind("}")``: a bare top-level *array* would have that
+    slice run from the first inner object to the last, producing
+    ``{...},{...}``, which is not JSON. Every stage that renders structured
+    output now asks for an object wrapping a named array, so the counter is
+    what makes a well-behaved answer parse instead of failing as malformed.
+    """
+    import json
+
+    if _is_degenerate(content):
+        raise ValueError(
+            "LLM returned degenerate output (repeated-token loop); "
+            "retrying on another model"
+        )
+
+    start = -1
+    for i, ch in enumerate(content):
+        if ch in "{[":
+            start = i
+            break
+    if start == -1:
+        raise ValueError("LLM returned no JSON object")
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(content)):
+        ch = content[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return json.loads(content[start : i + 1])
+    raise ValueError("LLM returned truncated JSON")
+
+
+# Measured from the x-ratelimit-* headers on Groq's free tier: 8,000 tokens per
+# minute, and one full-text extraction costs ~7.5k (prompt + completion). Firing
+# the 12-paper extraction pool in parallel therefore trips the limit immediately
+# and every paper burns 20s+ of backoff instead. Pacing requests keeps the whole
+# pool at the 12-paper corpus size the pipeline is configured for.
+_TPM_BY_HOST: dict[str, int] = {"api.groq.com": 8_000}
+_TOKEN_BUCKETS: dict[str, "_TokenBucket"] = {}
+# ~4 characters per token is close enough for budgeting; under-reserving is
+# corrected by the provider's own 429, over-reserving only costs a little wall
+# clock.
+_CHARS_PER_TOKEN = 4
+# Ceiling on a single wait, so a pathological reservation cannot hang a stage.
+_MAX_BUCKET_WAIT_S = 120.0
+
+
+class _TokenBucket:
+    """Process-wide tokens-per-minute budget for one provider account."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.available = float(capacity)
+        self.updated = time.monotonic()
+
+    def reserve(self, tokens: float) -> float:
+        """Take `tokens` from the budget, returning seconds to wait first."""
+        self.refill()
+        need = tokens - self.available
+        if need <= 0:
+            self.available -= tokens
+            return 0.0
+        wait = min(need / (self.capacity / 60.0), _MAX_BUCKET_WAIT_S)
+        # Charge the tokens either way: waiting for a reset window still costs
+        # this call a slot, so callers cannot escape pacing by asking twice.
+        self.available = max(0.0, self.available - tokens)
+        self.updated = time.monotonic()
+        return wait
+
+    def refill(self) -> None:
+        now = time.monotonic()
+        self.available = min(
+            self.capacity, self.available + (now - self.updated) * (self.capacity / 60.0)
+        )
+        self.updated = now
+
+
+def _estimate_tokens(messages: list[dict[str, str]], max_tokens: int) -> int:
+    chars = sum(len(str(m.get("content", ""))) for m in messages)
+    return chars // _CHARS_PER_TOKEN + max_tokens
+
+
 class LLMClient:
     # Request-level timeout so a slow/unresponsive provider fails fast
     # instead of hanging the whole pipeline (and dropping the UI proxy).
-    REQUEST_TIMEOUT = 60.0
+    # Configurable via LLM_REQUEST_TIMEOUT for slow tiers/providers.
+    REQUEST_TIMEOUT: float = settings.LLM_REQUEST_TIMEOUT
 
     def __init__(
         self,
@@ -238,9 +431,24 @@ class LLMClient:
         self.reasoning_effort = effort.strip() or None
 
     def _extra_body(self) -> dict[str, Any] | None:
+        """Provider-specific request extras, merged into a single body.
+
+        Nemotron is a reasoning model. Left on, it spends most of the token
+        budget on ``reasoning_content`` and can return an *empty* ``content``
+        once that budget is gone -- which surfaces as "LLM returned no JSON
+        object" even though the HTTP call returned 200. Turning thinking off
+        makes structured output both reliable and far cheaper: the same reply
+        measured 278 completion tokens with it on versus 25 with it off.
+        """
+        body: dict[str, Any] = {}
+        # Reasoning effort (gpt-oss/qwen3 on Groq): "low" keeps output-token
+        # burn minimal for extraction/classification calls. Gate on the model
+        # id — other providers 400 on unknown params.
         if self.reasoning_effort and ("gpt-oss" in self.model or "qwen" in self.model):
-            return {"reasoning_effort": self.reasoning_effort}
-        return None
+            body["reasoning_effort"] = self.reasoning_effort
+        if "nemotron" in self.model:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        return body or None
 
     async def complete_json(
         self,
@@ -257,7 +465,11 @@ class LLMClient:
         1. Strict ``json_schema`` response format (best: guaranteed schema).
         2. Loose ``json_object`` mode + ``json.loads`` (for models without
            schema support, e.g. smaller Qwen/distill models on Groq).
-        3. Plain completion + extract the first ``{...}`` block and parse it.
+        3. Plain completion + extract the first complete JSON value and parse it.
+
+        Steps 1-2 are skipped for a model that has already been seen to reject
+        ``response_format`` (the ``:free`` tiers), and step 3 is then retried,
+        so such a model costs one request per call instead of seven.
 
         ``respect_circuit=False`` is for the multi-model router: it manages
         per-model eligibility itself, so one model's quota must not trip the
@@ -270,41 +482,71 @@ class LLMClient:
             return respect_circuit and _is_degraded()
 
         last_error: Exception | None = None
+        # A model already known to reject response_format goes straight to raw
+        # extraction: one request instead of retries x 2 rejected ones.
+        structured_ok = self.model not in _NO_RESPONSE_FORMAT
         for attempt in range(1, retries + 1):
             if respect_circuit:
                 _guard_degraded(self.model)
-            try:
-                return await self._complete_json_schema(
-                    messages, response_schema, max_tokens, temperature
-                )
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                _note_llm_error(exc)
-                _raise_if_terminal(exc)
-            if not _blocked():
+            if structured_ok:
                 try:
-                    return await self._complete_json_object(messages, max_tokens, temperature)
+                    return await self._complete_json_schema(
+                        messages, response_schema, max_tokens, temperature
+                    )
                 except Exception as exc:  # noqa: BLE001
                     last_error = exc
                     _note_llm_error(exc)
                     _raise_if_terminal(exc)
+                    if is_response_format_unsupported(exc):
+                        _NO_RESPONSE_FORMAT.add(self.model)
+                        structured_ok = False
+                if not _blocked():
+                    try:
+                        return await self._complete_json_object(messages, max_tokens, temperature)
+                    except Exception as exc:  # noqa: BLE001
+                        last_error = exc
+                        _note_llm_error(exc)
+                        _raise_if_terminal(exc)
+                        if is_response_format_unsupported(exc):
+                            _NO_RESPONSE_FORMAT.add(self.model)
+                            structured_ok = False
             if attempt < retries and not _blocked():
                 await asyncio.sleep(_retry_delay(attempt, last_error))
         if respect_circuit:
             _guard_degraded(self.model)
-        try:
-            return await self._complete_json_raw(messages, max_tokens, temperature)
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            _note_llm_error(exc)
-            _raise_if_terminal(exc)
-            if respect_circuit:
-                _guard_degraded(self.model)
+        for attempt in range(1, retries + 1):
+            try:
+                return await self._complete_json_raw(messages, max_tokens, temperature)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                _note_llm_error(exc)
+                _raise_if_terminal(exc)
+                if attempt < retries and not _blocked():
+                    await asyncio.sleep(_retry_delay(attempt, last_error))
         _remember_final_failure(last_error)
         raise RuntimeError(
             f"LLM call failed after {retries} attempts (model={self.model}): "
             f"{type(last_error).__name__}: {last_error}"
         ) from last_error
+
+    async def _throttle(self, messages: list[dict[str, str]], max_tokens: int) -> None:
+        """Pace this call against the provider's tokens-per-minute budget.
+
+        No-op for providers without a measured free-tier ceiling: the point is to
+        stop the extraction pool from stampeding a limit it cannot recover from
+        quickly, not to slow down providers that do not need it.
+        """
+        host = urlparse(self.base_url).netloc
+        capacity = _TPM_BY_HOST.get(host)
+        if not capacity:
+            return
+        bucket = _TOKEN_BUCKETS.get(host)
+        if bucket is None:
+            bucket = _TOKEN_BUCKETS[host] = _TokenBucket(capacity)
+        wait = bucket.reserve(_estimate_tokens(messages, max_tokens))
+        if wait > 0:
+            _log.info("Pacing LLM call to %s: waiting %.1fs for its token budget", host, wait)
+            await asyncio.sleep(wait)
 
     async def _complete_json_schema(
         self,
@@ -314,6 +556,7 @@ class LLMClient:
         temperature: float,
     ) -> dict[str, Any]:
         import json
+        await self._throttle(messages, max_tokens)
 
         response = await self.client.chat.completions.create(
             model=self.model,
@@ -339,6 +582,7 @@ class LLMClient:
         temperature: float,
     ) -> dict[str, Any]:
         import json
+        await self._throttle(messages, max_tokens)
 
         response = await self.client.chat.completions.create(
             model=self.model,
@@ -360,7 +604,7 @@ class LLMClient:
         max_tokens: int,
         temperature: float,
     ) -> dict[str, Any]:
-        import json
+        await self._throttle(messages, max_tokens)
 
         response = await self.client.chat.completions.create(
             model=self.model,
@@ -371,11 +615,7 @@ class LLMClient:
             extra_body=self._extra_body(),
         )
         content = response.choices[0].message.content or ""
-        start = content.find("{")
-        end = content.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError("LLM returned no JSON object")
-        return json.loads(content[start : end + 1])
+        return _extract_json_payload(content)
 
     async def complete_text(
         self,

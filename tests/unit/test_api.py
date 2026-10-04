@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from research_agent.api.app import create_app
+from research_agent.discovery.exact_match import ExactMatchProbe
 from research_agent.models.schemas import PaperInsight, PaperMetadata, PaperRole
 
 
@@ -18,6 +19,18 @@ def _mock_llm_healthcheck():
     with patch(
         "research_agent.api.app.check_llm_health",
         AsyncMock(return_value=(True, "test provider ok")),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_exact_match():
+    # Every POST /research does an arXiv exact-title lookup first. Default it to
+    # "no exact match" (field mode) so existing tests stay hermetic; the paper-mode
+    # tests below override this.
+    with patch(
+        "research_agent.api.app.probe_exact_paper_match",
+        AsyncMock(return_value=ExactMatchProbe(None)),
     ):
         yield
 
@@ -529,3 +542,550 @@ def test_retry_analysis_unknown_job_404s():
     app = create_app()
     with TestClient(app) as client:
         assert client.post("/research/nope/retry-analysis").status_code == 404
+
+
+def test_llm_calls_endpoint_lists_observability_rows():
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.get("/llm-calls")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "calls" in body
+        assert isinstance(body["calls"], list)
+        limit_resp = client.get("/llm-calls?limit=5")
+        assert limit_resp.status_code == 200
+        assert len(limit_resp.json()["calls"]) <= 5
+
+
+# --- Phase 4: mode resolution ----------------------------------------------------
+
+
+def _submit(client: TestClient, topic: str, **body) -> dict:
+    resp = client.post("/research", json={"topic": topic, **body})
+    assert resp.status_code == 202, resp.text
+    return resp.json()
+
+
+def test_exact_title_query_reports_paper_mode():
+    matched = PaperMetadata(
+        paper_id="1706.03762",
+        title="Attention Is All You Need",
+        authors=["Vaswani et al."],
+        abstract="The dominant sequence transduction models...",
+        pdf_url="https://arxiv.org/pdf/1706.03762",
+    )
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.probe_exact_paper_match",
+            AsyncMock(return_value=ExactMatchProbe(matched)),
+        ),
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())),
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "Attention Is All You Need")
+            status = _wait_for(client, created["research_id"])
+    assert created["run_mode"] == "paper"
+    assert created["exact_match"]["paper_id"] == "1706.03762"
+    assert status["run_mode"] == "paper"
+    assert status["exact_match"]["title"] == "Attention Is All You Need"
+
+
+def test_topic_query_reports_field_mode():
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.probe_exact_paper_match",
+            AsyncMock(return_value=ExactMatchProbe(None)),
+        ),
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())),
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "retrieval augmented generation")
+    assert created["run_mode"] == "field"
+    assert created["exact_match"] is None
+
+
+def test_paper_mode_seeds_the_matched_paper_as_the_only_candidate():
+    matched = PaperMetadata(
+        paper_id="1706.03762",
+        title="Attention Is All You Need",
+        authors=["Vaswani et al."],
+        abstract="abs",
+        pdf_url="https://arxiv.org/pdf/1706.03762",
+    )
+    seen: dict = {}
+
+    class _CapturingGraph(_FakeGraph):
+        async def astream(self, state):
+            seen.update(state)
+            async for event in super().astream(state):
+                yield event
+
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.probe_exact_paper_match",
+            AsyncMock(return_value=ExactMatchProbe(matched)),
+        ),
+        patch("research_agent.api.app.build_graph", return_value=_CapturingGraph(_completed_events())),
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "Attention Is All You Need")
+            _wait_for(client, created["research_id"])
+    assert seen["run_mode"] == "paper"
+    assert seen["exact_match_paper_id"] == "1706.03762"
+    assert [p.paper_id for p in seen["candidate_papers"]] == ["1706.03762"]
+    # Canonical so it keeps its guaranteed slot through select_node.
+    assert seen["candidate_papers"][0].is_canonical is True
+
+
+def test_mode_field_forces_landscape_even_for_an_exact_title():
+    app = create_app()
+    with patch(
+        "research_agent.api.app.probe_exact_paper_match",
+        AsyncMock(return_value=ExactMatchProbe(PaperMetadata(
+            paper_id="1706.03762", title="Attention Is All You Need", abstract="abs"
+        ))),
+    ) as fake, patch(
+        "research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "Attention Is All You Need", mode="field")
+    assert created["run_mode"] == "field"
+    # "field" means don't even look it up: a user-chosen escape hatch must not
+    # pay for a lookup it will ignore.
+    fake.assert_not_awaited()
+
+
+def test_mode_paper_still_requires_an_exact_match():
+    # Forcing paper mode with a topic that is not a paper title must not invent
+    # a paper; it falls back to field mode.
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.probe_exact_paper_match",
+            AsyncMock(return_value=ExactMatchProbe(None)),
+        ),
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())),
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "some broad topic", mode="paper")
+    assert created["run_mode"] == "field"
+
+
+def test_paper_and_field_modes_do_not_share_a_cached_job():
+    # Same title, two intents: the single-paper run must not be served to
+    # someone who asked for the landscape (or vice versa).
+    matched = PaperMetadata(
+        paper_id="1706.03762", title="Attention Is All You Need", abstract="abs"
+    )
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.probe_exact_paper_match",
+            AsyncMock(return_value=ExactMatchProbe(matched)),
+        ),
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())),
+    ):
+        client = TestClient(app)
+        with client:
+            paper_job = _submit(client, "Attention Is All You Need")
+            _wait_for(client, paper_job["research_id"])
+            with patch(
+                "research_agent.api.app.probe_exact_paper_match",
+                AsyncMock(return_value=ExactMatchProbe(None)),
+            ):
+                field_job = _submit(client, "Attention Is All You Need", mode="field")
+    assert field_job["research_id"] != paper_job["research_id"]
+    assert field_job["run_mode"] == "field"
+    assert field_job["cached"] is False
+
+
+def test_exact_match_lookup_failure_falls_back_to_field_mode():
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.probe_exact_paper_match",
+            AsyncMock(side_effect=RuntimeError("arxiv down")),
+        ),
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())),
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "Attention Is All You Need")
+    assert created["run_mode"] == "field"
+
+
+# --- Phase 4 regression: empty landscape must still be shaped ----------------
+
+
+def test_shaped_landscape_backs_every_collection_with_a_list():
+    from research_agent.api.app import _shaped_landscape
+
+    # What a no-relevant-papers run used to send: an empty object.
+    shaped = _shaped_landscape({})
+    for field in (
+        "key_papers",
+        "themes",
+        "timeline",
+        "relationships",
+        "reading_path",
+        "current_directions",
+        "sources",
+    ):
+        assert shaped[field] == []
+    # A missing/non-dict value is shaped too.
+    assert _shaped_landscape(None)["key_papers"] == []
+
+
+def test_shaped_landscape_coerces_bad_field_types():
+    from research_agent.api.app import _shaped_landscape
+
+    shaped = _shaped_landscape({"topic": "sdfg", "key_papers": None, "themes": "nope"})
+    assert shaped["topic"] == "sdfg"
+    assert shaped["key_papers"] == []
+    assert shaped["themes"] == []
+
+
+def test_landscape_endpoint_never_returns_a_bare_empty_object():
+    # Simulate a completed job whose landscape stage produced nothing; the
+    # endpoint must still return the full shape, not `{}`.
+    app = create_app()
+    with patch("research_agent.api.app.build_graph", return_value=_FakeGraph([
+        ("landscape", {"research_landscape": {}, "run_metadata": {}, "errors": []}),
+    ])):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "sdfg")
+            status = _wait_for(client, created["research_id"])
+            resp = client.get(f"/research/{status['research_id']}/landscape")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["key_papers"] == []
+    assert isinstance(body["themes"], list)
+
+
+# --------------------------------------------------------------------------
+# Architecture graph and figure metadata
+# --------------------------------------------------------------------------
+
+
+def _graph_insight_events() -> list:
+    """One insight carrying a figure-backed architecture graph."""
+    from research_agent.models.schemas import (
+        ArchitectureEdge,
+        ArchitectureGraph,
+        ArchitectureNode,
+        ArchitectureRelationship,
+        ArchitectureTypology,
+        EvidenceSourceType,
+        VerificationStatus,
+    )
+
+    insight = PaperInsight(
+        paper_id="1706.03762",
+        title="Attention Is All You Need",
+        problem="p",
+        research_question="q",
+        key_idea="i",
+        method="m",
+        architecture="a",
+        paper_role=PaperRole.FOUNDATIONAL,
+        architecture_graph=ArchitectureGraph(
+            type="encoder-decoder transformer",
+            groups=["Encoder"],
+            partial=True,
+            notes=["the paper does not state every connection"],
+            nodes=[
+                ArchitectureNode(
+                    id="enc",
+                    name="Encoder",
+                    typology=ArchitectureTypology.ENCODER,
+                    group="Encoder",
+                    repeat_count=6,
+                    source_type=EvidenceSourceType.FULL_TEXT,
+                    verification_status=VerificationStatus.TEXT_SUPPORTED,
+                    quote="The encoder is composed",
+                ),
+                ArchitectureNode(
+                    id="ffn",
+                    name="Feed Forward",
+                    typology=ArchitectureTypology.FEEDFORWARD,
+                    source_type=EvidenceSourceType.FIGURE_OCR,
+                    verification_status=VerificationStatus.COMPONENT_VERIFIED,
+                    quote="Feed Forward",
+                    figure_id="figure_1",
+                    page=3,
+                ),
+            ],
+            edges=[
+                ArchitectureEdge(
+                    id="enc__contains__ffn",
+                    source="enc",
+                    target="ffn",
+                    relationship=ArchitectureRelationship.CONTAINS,
+                    verification_status=VerificationStatus.TEXT_SUPPORTED,
+                    quote="Each layer has two sub-layers.",
+                )
+            ],
+        ),
+    )
+    paper = PaperMetadata(paper_id="1706.03762", title="Attention Is All You Need")
+    return [
+        ("extract", {"paper_insights": [insight]}),
+        ("select", {"selected_papers": [paper]}),
+    ]
+
+
+def test_insights_endpoint_exposes_the_architecture_graph():
+    app = create_app()
+    with (
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_graph_insight_events())),
+        TestClient(app) as client,
+    ):
+        research_id = client.post("/research", json={"topic": "attention"}).json()["research_id"]
+        _wait_for(client, research_id)
+        resp = client.get(f"/research/{research_id}/insights")
+    assert resp.status_code == 200
+    graph = resp.json()["insights"][0]["architecture_graph"]
+    assert graph["type"] == "encoder-decoder transformer"
+    assert graph["partial"] is True
+    assert graph["groups"] == ["Encoder"]
+    assert [n["id"] for n in graph["nodes"]] == ["enc", "ffn"]
+    ffn = next(n for n in graph["nodes"] if n["id"] == "ffn")
+    # The evidence panel needs to know a node came from a figure, and which one.
+    assert ffn["source_type"] == "figure_ocr"
+    assert ffn["verification_status"] == "component_verified"
+    assert ffn["figure_id"] == "figure_1"
+    assert next(n for n in graph["nodes"] if n["id"] == "enc")["repeat_count"] == 6
+    assert graph["edges"][0]["relationship"] == "contains"
+    assert graph["edges"][0]["source"] == "enc"
+
+
+def test_insights_endpoint_returns_null_graph_for_paper_without_one():
+    app = create_app()
+    with (
+        patch("research_agent.api.app.build_graph", return_value=_FakeGraph(_insights_events())),
+        TestClient(app) as client,
+    ):
+        research_id = client.post("/research", json={"topic": "RAG"}).json()["research_id"]
+        _wait_for(client, research_id)
+        resp = client.get(f"/research/{research_id}/insights")
+    # null, not {}: the frontend distinguishes "no graph" (fall back to prose)
+    # from "an empty graph" (which would render a blank canvas as a result).
+    assert resp.json()["insights"][0]["architecture_graph"] is None
+
+
+def test_figures_endpoint_returns_metadata_and_ocr_text(tmp_path, monkeypatch):
+    from research_agent.config.settings import settings
+    from research_agent.storage import db as store
+
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'api.db'}")
+    store.init_db()
+    with store.session_scope() as session:
+        store.save_figures(
+            session,
+            "1706.03762",
+            [
+                {
+                    "figure_key": "figure_1",
+                    "figure_number": 1,
+                    "page": 3,
+                    "caption": "Figure 1: The Transformer - model architecture.",
+                    "source_kind": "raster",
+                    "bbox": [79.0, 62.0, 528.0, 460.0],
+                    "ocr_text": "Feed Forward\nAdd & Norm",
+                    "ocr_status": "ok",
+                },
+                {
+                    "figure_key": "figure_2",
+                    "page": 4,
+                    "caption": "Figure 2: Scaled Dot-Product Attention.",
+                    "source_kind": "vector",
+                    "text_text": "Linear\nScaled Dot-Product Attention",
+                    "ocr_status": "skipped",
+                },
+            ],
+            "3",
+        )
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.get("/research/any/papers/1706.03762/figures")
+    assert resp.status_code == 200
+    figures = resp.json()["figures"]
+    assert len(figures) == 2
+    assert figures[0]["figure_key"] == "figure_1"
+    assert figures[0]["page"] == 3
+    assert figures[0]["has_ocr"] is True
+    # The OCR text is what a figure-sourced claim is verified against, so the
+    # evidence panel must be able to show it.
+    assert "Feed Forward" in figures[0]["ocr_text"]
+    assert figures[1]["has_ocr"] is False
+
+
+def test_figures_endpoint_never_returns_image_data(tmp_path, monkeypatch):
+    """No figure pixels are stored, so none may be served. An `image_path` in a
+    response would point at nothing and imply a feature that does not exist."""
+    from research_agent.config.settings import settings
+    from research_agent.storage import db as store
+
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'api2.db'}")
+    store.init_db()
+    with store.session_scope() as session:
+        store.save_figures(
+            session,
+            "p1",
+            [{"figure_key": "figure_1", "page": 1, "ocr_text": "x", "image_path": "/tmp/fig1.png"}],
+            "3",
+        )
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.get("/research/any/papers/p1/figures")
+    figure = resp.json()["figures"][0]
+    assert "image_path" not in figure
+    assert "image" not in resp.text.lower()
+
+
+def test_figures_endpoint_returns_empty_for_text_only_paper(tmp_path, monkeypatch):
+    from research_agent.config.settings import settings
+    from research_agent.storage import db as store
+
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'api3.db'}")
+    store.init_db()
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.get("/research/any/papers/nothing-here/figures")
+    assert resp.status_code == 200
+    assert resp.json()["figures"] == []
+
+
+# --------------------------------------------------------------------------
+# A rate-limited or hanging arXiv must not read as a dead backend
+# --------------------------------------------------------------------------
+
+
+def test_rate_limited_probe_warns_instead_of_failing():
+    """The user-visible failure this prevents: the proxy gave up on a 150s
+    probe, reset the socket, and the UI reported "Backend unreachable: API 500"
+    while the API was healthy. Now the run starts and says why it may be thin."""
+    app = create_app()
+    with patch(
+        "research_agent.api.app.probe_exact_paper_match",
+        AsyncMock(return_value=ExactMatchProbe(None, rate_limited=True)),
+    ), patch(
+        "research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "dense retrieval reranking")
+    warning = created["warning"]
+    assert warning is not None and "rate limiting" in warning
+    assert created["run_mode"] == "field"
+
+
+def test_timed_out_probe_warns_and_still_runs():
+    app = create_app()
+    with patch(
+        "research_agent.api.app.probe_exact_paper_match",
+        AsyncMock(return_value=ExactMatchProbe(None, timed_out=True)),
+    ), patch(
+        "research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "dense retrieval reranking")
+    assert "did not answer" in created["warning"]
+    assert created["status"] in ("queued", "running", "completed")
+
+
+def test_clean_probe_reports_no_warning():
+    app = create_app()
+    with patch(
+        "research_agent.api.app.probe_exact_paper_match",
+        AsyncMock(return_value=ExactMatchProbe(None)),
+    ), patch(
+        "research_agent.api.app.build_graph", return_value=_FakeGraph(_completed_events())
+    ):
+        client = TestClient(app)
+        with client:
+            created = _submit(client, "a normal field topic")
+    assert created["warning"] is None
+
+
+# --------------------------------------------------------------------------
+# Provenance in the payload: the UI needs to know what to distrust
+# --------------------------------------------------------------------------
+
+
+def _insight_with_graph(nodes) -> PaperInsight:
+    from research_agent.models.schemas import ArchitectureGraph
+
+    insight = PaperInsight(
+        paper_id="1706.03762",
+        title="Attention Is All You Need",
+        problem="p",
+        research_question="q",
+    )
+    insight.architecture_graph = ArchitectureGraph(nodes=nodes, edges=[])
+    return insight
+
+
+def test_insight_payload_names_the_vision_only_nodes():
+    """The frontend cannot re-derive which claims rest on a vision read, so the
+    risky ones are named for it."""
+    from research_agent.api.app import _dump_insight
+    from research_agent.models.schemas import (
+        ArchitectureNode,
+        VerificationSource,
+    )
+
+    insight = _insight_with_graph(
+        [
+            ArchitectureNode(
+                id="ff",
+                name="Feed Forward",
+                verified_via=VerificationSource.FIGURE_VISION,
+            ),
+            ArchitectureNode(
+                id="enc", name="Encoder", verified_via=VerificationSource.PAPER_TEXT
+            ),
+        ]
+    )
+
+    data = _dump_insight(insight, None)
+
+    assert data["vision_only_nodes"] == ["Feed Forward"]
+    # Each node also carries its own source, so the UI can label the rest.
+    node = next(n for n in data["architecture_graph"]["nodes"] if n["id"] == "ff")
+    assert node["verified_via"] == "figure_vision"
+
+
+def test_insight_payload_reports_no_vision_only_nodes_when_there_are_none():
+    from research_agent.api.app import _dump_insight
+    from research_agent.models.schemas import (
+        ArchitectureNode,
+        VerificationSource,
+    )
+
+    insight = _insight_with_graph(
+        [ArchitectureNode(id="enc", name="Encoder", verified_via=VerificationSource.FIGURE_OCR)]
+    )
+
+    assert _dump_insight(insight, None)["vision_only_nodes"] == []
+
+
+def test_insight_payload_without_a_graph_reports_an_empty_risk_set():
+    from research_agent.api.app import _dump_insight
+
+    insight = PaperInsight(
+        paper_id="x", title="A paper", problem="p", research_question="q"
+    )
+    assert insight.architecture_graph is None
+
+    assert _dump_insight(insight, None)["vision_only_nodes"] == []

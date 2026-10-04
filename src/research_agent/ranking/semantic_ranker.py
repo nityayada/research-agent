@@ -10,7 +10,20 @@ from research_agent.ranking.bm25_rank import normalize_scores
 class EmbeddingRanker:
     def __init__(self, model_name: str | None = None):
         self.model_name = model_name or settings.EMBED_MODEL
-        self.model = SentenceTransformer(self.model_name)
+        self._model: SentenceTransformer | None = None
+
+    @property
+    def model(self) -> SentenceTransformer:
+        """Weights load on first use, not at construction.
+
+        ``rank`` returns early on an empty pool and ``model_name`` is often all
+        a caller needs, yet the old eager load still pulled ~90MB of weights
+        from the HF Hub -- so a unit test asserting a model name downloaded a
+        model, and an unused ranker cost a real network round trip.
+        """
+        if self._model is None:
+            self._model = SentenceTransformer(self.model_name)
+        return self._model
 
     def encode(self, texts: list[str]) -> list[list[float]]:
         embeddings = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=False)

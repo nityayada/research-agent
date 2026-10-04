@@ -16,6 +16,19 @@ _log = logging.getLogger(__name__)
 
 _WORD_RE = re.compile(r"\S+")
 
+# PDF line wrapping splits a word with a trailing "-" at the end of the line
+# ("representa-" + next line starting "tion model ..."). Join those back so
+# chunk windows and the LLM digest read clean prose and quoted evidence is
+# verbatim-validatable. Real hyphenated words that wrap ("pre-\ntraining")
+# are joined without the hyphen too: the model and the verifier then both
+# see the same joined form, so quotes still verify.
+_LINE_BREAK_HYPHEN = re.compile(r"(?<=[a-z0-9])-\n(?=[a-z0-9])")
+
+
+def join_line_break_hyphens(text: str) -> str:
+    """Fold words split across a PDF line break back into one token."""
+    return _LINE_BREAK_HYPHEN.sub("", text or "")
+
 
 def chunk_document(
     parsed: dict,
@@ -41,7 +54,12 @@ def _chunk_document(
     parsed: dict, paper_id: str, target_chars: int, overlap_chars: int
 ) -> list[dict]:
     full_text = parsed.get("text", "") or ""
-    page_texts = parsed.get("page_texts") or ([full_text] if full_text else [])
+    raw_pages = parsed.get("page_texts") or ([full_text] if full_text else [])
+    # Repair PDF line-break hyphenation up front so chunk windows, the digest,
+    # and evidence quote verification all agree. Doc-level char offsets shift
+    # by a few chars per page, but section attribution picks the nearest
+    # preceding heading, so the drift is tolerable.
+    page_texts = [join_line_break_hyphens(pg) for pg in raw_pages]
     sections = parsed.get("sections", []) or []
 
     # Doc-level offsets of each page (matches parse_pdf's text + "\n" join).

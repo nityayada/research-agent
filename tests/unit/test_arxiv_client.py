@@ -1,6 +1,6 @@
 """Unit tests for arXiv discovery (curl transport + stdlib Atom parsing)."""
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import quote_plus
 
 import pytest
@@ -10,6 +10,8 @@ from research_agent.discovery.arxiv_client import (
     _build_query_url,
     _entry_to_paper,
     _parse_feed,
+    _parse_retry_after,
+    _strip_response_headers,
     search_arxiv,
     search_many,
 )
@@ -275,3 +277,150 @@ def test_fetch_sends_descriptive_user_agent():
     assert "-A" in args
     ua = args[args.index("-A") + 1]
     assert ua.startswith("ResearchAgent/")
+
+
+# --------------------------------------------------------------------------
+# Rate limiting is a property of the host, not of one query
+# --------------------------------------------------------------------------
+
+
+def test_parse_retry_after_reads_seconds():
+    assert _parse_retry_after("HTTP/1.1 429\r\nRetry-After: 42\r\n\r\n") == 42.0
+
+
+def test_parse_retry_after_ignores_absent_and_malformed():
+    assert _parse_retry_after(None) is None
+    assert _parse_retry_after("Content-Type: text/html") is None
+    # An HTTP-date form is not honoured; arXiv does not send one today.
+    assert _parse_retry_after("Retry-After: Wed, 21 Oct 2026 07:28:00 GMT") is None
+
+
+def test_parse_retry_after_is_bounded():
+    """A stray huge value must not park the run for an hour."""
+    assert _parse_retry_after("Retry-After: 99999") == 120.0
+
+
+@pytest.mark.asyncio
+async def test_retry_after_overrides_our_backoff_guess():
+    """Guessing shorter than the server asked is what keeps an IP throttled, so
+    arXiv's own advice has to win over our exponential guess."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with (
+        patch(
+            "research_agent.discovery.arxiv_client._fetch_feed_xml",
+            side_effect=[FeedFetchError("http://x", 429, retry_after=90.0), SAMPLE_FEED],
+        ),
+        patch("asyncio.sleep", side_effect=fake_sleep),
+    ):
+        papers = await search_arxiv("RAG", max_results=5)
+    assert len(papers) == 2
+    assert sleeps == [90.0]
+
+
+@pytest.mark.asyncio
+async def test_fan_out_stops_after_a_refusal_instead_of_burning_every_query():
+    """Six queries each running a 30s+60s ladder against a wall is what turned a
+    rate limit into a fifteen-minute run that stayed rate-limited throughout."""
+    attempts: list[str] = []
+
+    async def fake_sleep(delay: float) -> None:
+        return None
+
+    def _refuse(url: str) -> str:
+        attempts.append(url)
+        raise FeedFetchError(url, 429)
+
+    queries = [f"all:q{i}" for i in range(6)]
+    with (
+        patch(
+            "research_agent.discovery.arxiv_client._fetch_feed_xml", side_effect=_refuse
+        ),
+        patch("asyncio.sleep", side_effect=fake_sleep),
+    ):
+        result = await search_many(queries, max_results_per_query=5)
+
+    assert result["rate_limited"] is True
+    # Three attempts for the first query (its ladder), and none for the rest.
+    assert len(attempts) == 3
+    assert len(result["errors"]) == 6
+    assert "skipped" in result["errors"][1]
+
+
+@pytest.mark.asyncio
+async def test_fan_out_keeps_the_queries_that_succeeded_before_the_refusal():
+    with (
+        patch(
+            "research_agent.discovery.arxiv_client._fetch_feed_xml",
+            # The second query has to exhaust its whole ladder before the refusal
+            # counts as the host throttling us, not just one request.
+            side_effect=[
+                SAMPLE_FEED,
+                FeedFetchError("http://x", 429),
+                FeedFetchError("http://x", 429),
+                FeedFetchError("http://x", 429),
+            ],
+        ),
+        patch("asyncio.sleep", AsyncMock()),
+    ):
+        result = await search_many(["all:first", "all:second", "all:third"])
+
+    assert len(result["papers"]) == 2, "a later refusal must discard earlier work"
+    assert result["rate_limited"] is True
+
+
+@pytest.mark.asyncio
+async def test_fan_out_does_not_flag_an_ordinary_failure_as_rate_limited():
+    """A 400 is our own bad query, not a throttled host, and must not stop the
+    remaining queries."""
+    calls: list[str] = []
+
+    def _fetch(url: str) -> str:
+        calls.append(url)
+        if len(calls) == 1:
+            raise FeedFetchError(url, 400)
+        return SAMPLE_FEED
+
+    with (
+        patch("research_agent.discovery.arxiv_client._fetch_feed_xml", side_effect=_fetch),
+        patch("asyncio.sleep", AsyncMock()),
+    ):
+        result = await search_many(["all:a", "all:b"])
+
+    assert result["rate_limited"] is False
+    assert len(calls) == 2, "the second query must still run"
+
+
+@pytest.mark.asyncio
+async def test_single_attempt_mode_surfaces_refusal_immediately():
+    """The exact-match probe path: one attempt, so a refused status is the answer
+    rather than something to retry."""
+    calls: list[str] = []
+
+    def _refuse(url: str) -> str:
+        calls.append(url)
+        raise FeedFetchError(url, 429)
+
+    with (
+        patch("research_agent.discovery.arxiv_client._fetch_feed_xml", side_effect=_refuse),
+        patch("asyncio.sleep", AsyncMock()),
+    ):
+        result = await search_many(["all:q"], max_attempts=1)
+
+    assert len(calls) == 1
+    assert result["rate_limited"] is True
+
+
+def test_fetch_strips_response_headers_from_a_successful_body():
+    """-D - prepends headers to the body; leaving them in would break feed parsing
+    on every successful request."""
+    payload = SAMPLE_FEED
+    body = f"HTTP/1.1 200 OK\r\ncontent-type: application/atom+xml\r\n\r\n{payload}"
+    assert _strip_response_headers(body) == payload
+
+
+def test_fetch_stripping_keeps_a_body_without_headers():
+    assert _strip_response_headers(SAMPLE_FEED) == SAMPLE_FEED

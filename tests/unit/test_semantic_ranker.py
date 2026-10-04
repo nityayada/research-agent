@@ -54,3 +54,25 @@ def test_encode_returns_numpy_not_device_tensors():
     assert result == [[1.0, 0.0], [0.5, 0.5]]
     _, kwargs = mock_model.encode.call_args
     assert kwargs.get("convert_to_numpy") is True
+
+
+def test_constructing_the_embedder_does_not_load_weights():
+    """Regression: eager loading made a name-only assertion pull ~90MB from the
+    HF Hub. Asserted directly because with weights already cached the network
+    kill-switch cannot see the regression."""
+    with patch("research_agent.ranking.semantic_ranker.SentenceTransformer") as ctor:
+        embedder = EmbeddingRanker(model_name="all-MiniLM-L6-v2")
+        assert embedder.model_name == "all-MiniLM-L6-v2"
+        ctor.assert_not_called()
+
+
+def test_first_encode_loads_weights_exactly_once():
+    mock_model = MagicMock()
+    mock_model.encode = MagicMock(return_value=[[1.0, 0.0], [0.5, 0.5]])
+    with patch(
+        "research_agent.ranking.semantic_ranker.SentenceTransformer", return_value=mock_model
+    ) as ctor:
+        embedder = EmbeddingRanker()
+        embedder.encode(["a", "b"])
+        embedder.encode(["c", "d"])
+    assert ctor.call_count == 1

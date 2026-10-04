@@ -33,11 +33,21 @@ class Settings(BaseSettings):
     # one account share one quota pool (see the secondary provider below).
     LLM_FALLBACK_MODELS: str = "openai/gpt-oss-20b,qwen/qwen3.8-27b"
     # Optional second provider with its own quota (e.g. OpenRouter). Blank =
-    # single-provider mode; the router skips unconfigured providers.
+    # single-provider mode; the router skips unconfigured providers. The
+    # explicit *Secondary* block wins when fully set; otherwise a bare
+    # OPENROUTER_API_KEY is enough to add OpenRouter as the failure-over
+    # provider (provider-level fallback across account keys — a spent same-
+    # account quota needs a *different* key, not just another model id).
     LLM_SECONDARY_PROVIDER: str = ""
     LLM_SECONDARY_BASE_URL: str = ""
     LLM_SECONDARY_API_KEY: str | None = None
     LLM_SECONDARY_MODELS: str = ""
+    OPENROUTER_API_KEY: str | None = None
+    LLM_OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    # Models tried on OpenRouter when it is the fallback provider.
+    LLM_OPENROUTER_MODELS: str = (
+        "openai/gpt-oss-120b,openai/gpt-4o-mini,meta-llama/llama-3.3-70b-instruct"
+    )
     # Optional per-section deep pass for the top-N ranked papers (extra LLM
     # calls per section; 0 = off). Needs the new evidence prompt to matter.
     LLM_DEEP_PASS_TOP_N: int = 0
@@ -45,9 +55,110 @@ class Settings(BaseSettings):
     # truncated every paper to 3000 chars — 7.6% of a typical paper — which
     # made results/limitations/architecture structurally unreachable. The
     # digest builder selects section-aware chunks up to this budget instead
-    # (18k chars ≈ one chunk per section for a 15-page paper, so breadth —
-    # including the conclusion — survives).
-    LLM_ANALYSIS_CHAR_BUDGET: int = 18000
+    # (15k chars ≈ curated one-chunk-per-section coverage for a 15-page paper,
+    # including the conclusion, while keeping output-token burn low on
+    # budget-limited tiers).
+    #
+    # This is the ceiling on how much paper text may be *offered* to a call. The
+    # digest actually sent for extraction is smaller, because the prompt and
+    # schema share the same per-request cap — see
+    # LLM_EXTRACTION_REQUEST_CHAR_BUDGET.
+    LLM_ANALYSIS_CHAR_BUDGET: int = 15000
+
+    # Total input-character budget for ONE extraction request: digest +
+    # prompt template + response schema + figure labels.
+    #
+    # The digest budget above was set when the prompt and schema were small, so
+    # they are not part of that number. They are not free at request time: the
+    # measured request for a 15-page paper was 9,256 tokens against a provider
+    # cap of 8,000, which trips a 413 and forces a shrink of the *paper text* —
+    # losing the method and complexity sections that architecture extraction
+    # depends on. The fixed overhead is now measured (extraction_request_
+    # overhead_chars) and subtracted from this budget to size the digest, so
+    # growing the prompt can no longer silently crowd out the paper.
+    #
+    # 21.5k chars ≈ 7.4k tokens, leaving headroom under the 8k per-request cap.
+    LLM_EXTRACTION_REQUEST_CHAR_BUDGET: int = 21500
+
+    # --- Figure OCR (evidence from diagrams) --------------------------------
+    # OCR is what reads a raster architecture diagram: its block labels are
+    # drawn as pixels and appear nowhere in the extracted text ("Add & Norm",
+    # "Positional Encoding" in Attention Is All You Need). Vector diagrams are
+    # already in the text layer and are never OCR'd.
+    #
+    # This is the only figure-related OCR and it is deliberately narrow: labels
+    # only, never topology. OCR cannot report arrows, so an OCR-derived edge is
+    # never treated as verified.
+    FIGURE_OCR_ENABLED: bool = True
+    # Per-paper cap on detected figures. A paper's first figures are its
+    # architecture; deep result plots are not worth OCR budget.
+    MAX_FIGURES_PER_PAPER: int = 6
+    # 300 DPI matches the page-level ocr_fallback and reliably reads small
+    # diagram labels; ~0.2-0.4s per region on the measured corpus.
+    FIGURE_OCR_DPI: int = 300
+    # Character budget for the figure-context block appended to the extraction
+    # prompt. Kept small and separate from the digest budget: the figure block
+    # is added on top of whatever the digest took, and
+    # extraction_request_overhead_chars() charges it against the request budget
+    # so labels never silently crowd out the paper text.
+    FIGURE_CONTEXT_CHAR_BUDGET: int = 2000
+
+    # --- Vision reading of drawn figures (opt-in) -------------------------
+    # OCR and the text layer cover vector diagrams and plot axes, but not a
+    # raster architecture whose block labels exist only as pixels: 20 of the 41
+    # raster figures in the measured corpus carry under 200 characters of
+    # extractable text, which is why those papers still reduce to a skeleton.
+    # Reading the cropped region with a vision model is the only way to see
+    # those labels.
+    #
+    # Off by default and inert without a key: the measured cost is ~17 figures
+    # across 13 papers for a full backfill, so it is a deliberate opt-in rather
+    # than something every run pays for. Whatever a vision model returns is
+    # stored as `vision_text` and then verified by the *same* deterministic
+    # _check_figure_claim path as OCR -- it grants component verification, never
+    # edge verification, so a diagram reading can never invent a connection.
+    FIGURE_VISION_ENABLED: bool = False
+    # Independent of the text model because the configured providers
+    # (gpt-oss/qwen via Groq) have no vision input at all.
+    FIGURE_VISION_MODEL: str = ""
+    FIGURE_VISION_BASE_URL: str = ""
+    FIGURE_VISION_API_KEY: str = ""
+    # Render resolution for the crop. 200 DPI reads block labels on a
+    # full-page-width diagram without the token cost of 300.
+    FIGURE_VISION_DPI: int = 200
+    # Per-paper cap, mirroring MAX_FIGURES_PER_PAPER's reasoning: a paper's
+    # first figures are its architecture and deep result plots are not.
+    FIGURE_VISION_MAX_FIGURES: int = 4
+    # Only read a figure when its existing text is too thin to attribute nodes
+    # from. Below this many characters of stored text, OCR/text layers cannot
+    # supply component names, which is exactly the gap vision fills.
+    FIGURE_VISION_MIN_TEXT_CHARS: int = 400
+
+    # --- Phase 2: token budgets, pacing, and observability -----------------
+    # Max output tokens requested per analysis/extraction call.
+    #
+    # Must leave room for the reasoning gpt-oss emits *before* its answer, since
+    # reasoning and content share this one budget. At 2048 the model spent
+    # ~1100 tokens reasoning and then returned a schema-valid object holding only
+    # 7 keys — every list field and all 6 evidence items silently missing — which
+    # the caller could only see as "no evidence". 4096 is what the extraction
+    # prompt actually needs for a component graph plus its citations.
+    LLM_MAX_OUTPUT_TOKENS: int = 4096
+    # Request-level timeout so a slow/unresponsive provider fails fast.
+    LLM_REQUEST_TIMEOUT: float = 60.0
+    # Transient (rate-limit/network) retries per model before failing over.
+    LLM_MAX_TRANSIENT_RETRIES: int = 2
+    # Max concurrent LLM analysis calls during extraction (pacing: stays well
+    # inside provider output-tokens-per-minute budget limits).
+    LLM_MAX_CONCURRENT_ANALYSES: int = 3
+    # Optional stagger between analysis calls per paper (ms), 0 = none.
+    LLM_PER_PAPER_DELAY_MS: int = 0
+    # Budget for the cheap candidate-classification (rerank) call: enough for
+    # a role/relevance verdict per candidate without full-text analysis cost.
+    LLM_CLASSIFICATION_MAX_TOKENS: int = 1536
+    # Reuse stored analysis/classification results across runs when the cache
+    # key matches (paper content hash + prompt + schema + model/provider).
+    LLM_CACHE_ENABLED: bool = True
 
     # Embeddings
     EMBED_MODEL: str = "all-MiniLM-L6-v2"
@@ -60,6 +171,19 @@ class Settings(BaseSettings):
     # ArXiv
     ARXIV_MAX_RESULTS: int = 50
     ARXIV_DELAY: float = 3.0
+    # --- Exact-title probe -------------------------------------------------
+    # POST /research awaits an arXiv title lookup before it can create the job,
+    # so whatever this probe costs is what the user waits for. arXiv answers 429
+    # from a rate-limited IP, and the discovery retry budget (30s + 60s) then
+    # turns one probe into ~150s -- longer than the browser/proxy tolerates, which
+    # surfaced as ECONNRESET and a "backend unreachable" message while the API was
+    # healthy. The probe is capped below that, and capped in its own right:
+    # failing to recognise a title only means the run proceeds in field mode.
+    EXACT_MATCH_TIMEOUT: float = 20.0
+    # One attempt, deliberately: this lookup is a convenience, not the
+    # discovery phase, so it must not spend the backoff budget that real paper
+    # fetching needs.
+    EXACT_MATCH_MAX_ATTEMPTS: int = 1
     # Comma-separated arXiv categories to restrict discovery to (keeps
     # unrelated fields like astro surveys out of CS/ML topics). Empty disables.
     ARXIV_CATEGORIES: str = "cs.CL,cs.LG,cs.AI,cs.IR"
@@ -67,27 +191,40 @@ class Settings(BaseSettings):
     # identification so sysadmins can reach out instead of blocking).
     ARXIV_CONTACT_EMAIL: str | None = None
 
-    # OpenAlex
-    # Contact email for OpenAlex's polite pool (higher rate limits). Falls back
-    # to ARXIV_CONTACT_EMAIL, then a generic placeholder.
-    OPENALEX_MAILTO: str | None = None
+    # Citation counts come from Semantic Scholar (discovery/citation_client.py),
+    # which needs no API key and no polite-pool email. There is deliberately no
+    # citation-provider setting: the OpenAlex integration it replaced left only
+    # an unused mailto behind, and a setting nothing reads is a lie about what
+    # the pipeline does.
 
     # Ranking
     BM25_WEIGHT: float = 0.4
     SEMANTIC_WEIGHT: float = 0.6
-    # Weight for the citation-count signal (OpenAlex) blended into the final
-    # combined score, so highly-cited/milestone papers outrank equal-relevance
-    # recent ones. The citation term is log-scaled and normalized to 0..1.
+    # Weight for the citation-count signal (Semantic Scholar) blended into the
+    # final combined score, so highly-cited/milestone papers outrank
+    # equal-relevance recent ones. The citation term is log-scaled and
+    # normalized to 0..1.
     CITATION_WEIGHT: float = 0.25
     TOP_K_CANDIDATES: int = 50
     # Papers ranked into the parse pool (download+extract this many), then the
     # best FINAL_PAPER_COUNT survivors are selected. Parsing a superset makes
-    # the final count resilient to PDF download/OCR failures. Kept deliberately
-    # small: extraction is the dominant cost of a run (provider OTPM budgets),
-    # so a leaner pool keeps runs fast while canonical/milestone papers are
-    # still guaranteed a slot by the select node.
-    PARSE_POOL_COUNT: int = 6
-    FINAL_PAPER_COUNT: int = 5
+    # the final count resilient to PDF download/OCR failures -- which is why the
+    # pool must stay comfortably ABOVE the final count, not equal to it. Kept
+    # small for cost reasons: extraction is the dominant expense of a run
+    # (provider OTPM and daily-token budgets), so every extra pool slot is paid
+    # for even when the paper later fails or drops out.
+    PARSE_POOL_COUNT: int = 12
+    FINAL_PAPER_COUNT: int = 8
+    # Single-paper mode. The query already named the paper, so there is nothing
+    # to rank and nothing to compare it against: one paper in, one paper out.
+    PAPER_PARSE_POOL_COUNT: int = 1
+    PAPER_FINAL_PAPER_COUNT: int = 1
+    # Relevance floor. FINAL_PAPER_COUNT is a ceiling, never a quota: a topic
+    # with three genuinely relevant papers must return three, not three plus
+    # two off-topic fillers. The bar is relative to the best candidate so a
+    # broad topic still yields a full set while a narrow one shrinks honestly.
+    MIN_TOPIC_RELEVANCE: float = 0.4
+    RELEVANCE_FLOOR_MARGIN: float = 0.3
 
     # Paths
     PROJECT_ROOT: Path = _REPO_ROOT
@@ -113,10 +250,6 @@ class Settings(BaseSettings):
         if self.ARXIV_CONTACT_EMAIL:
             return f"{base} (mailto:{self.ARXIV_CONTACT_EMAIL})"
         return base
-
-    @property
-    def openalex_mailto(self) -> str:
-        return self.OPENALEX_MAILTO or self.ARXIV_CONTACT_EMAIL or "researchagent@example.com"
 
     @property
     def llm_client_kwargs(self) -> dict:

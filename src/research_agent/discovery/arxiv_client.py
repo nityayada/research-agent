@@ -34,13 +34,34 @@ _TRANSIENT_STATUS = _RATE_LIMIT_STATUS | {0}
 # Exponential backoff for rate-limited requests: 30s, 60s, then give up.
 _RATE_LIMIT_BACKOFF_BASE = 30.0
 _RATE_LIMIT_ATTEMPTS = 3
+# arXiv's Retry-After is authoritative but still bounded here, so a stray large
+# value cannot silently turn one search into a multi-minute wait.
+_MAX_RETRY_AFTER = 120.0
 
 
 class FeedFetchError(Exception):
-    def __init__(self, url: str, status: int):
+    def __init__(self, url: str, status: int, retry_after: float | None = None):
         super().__init__(f"Page request resulted in HTTP {status} ({url})")
         self.url = url
         self.status = status
+        # Seconds arXiv asked us to wait, when it said so. Their guidance beats
+        # our own backoff guess: guessing shorter is what keeps an IP limited.
+        self.retry_after = retry_after
+
+
+class _RateLimited(Exception):
+    """Raised internally once arXiv has refused us and retrying would be rude.
+
+    Distinct from FeedFetchError because the consequence differs: a failed single
+    query is recoverable, while a rate-limited *host* means every remaining query
+    in the fan-out will be refused too. Retrying each of six queries on its own
+    ladder is what turned a rate limit into a fifteen-minute run that stayed
+    rate-limited throughout.
+    """
+
+    def __init__(self, retry_after: float | None = None):
+        super().__init__("arXiv is rate limiting this network")
+        self.retry_after = retry_after
 
 
 def _normalize_paper_id(paper_id: str) -> str:
@@ -108,6 +129,41 @@ def _find_curl() -> str | None:
     return None
 
 
+def _parse_retry_after(headers: str | None) -> float | None:
+    """Seconds from a Retry-After header, when arXiv sends one.
+
+    Only the delta-seconds form is honoured; an HTTP-date would need clock-skew
+    handling for a value arXiv does not currently send.
+    """
+    for line in (headers or "").splitlines():
+        name, _, value = line.partition(":")
+        if name.strip().lower() != "retry-after":
+            continue
+        try:
+            seconds = float(value.strip())
+        except ValueError:
+            return None
+        return max(0.0, min(seconds, _MAX_RETRY_AFTER))
+    return None
+
+
+def _strip_response_headers(body: str) -> str:
+    """Drop the header block that ``-D -`` prepends to the response body.
+
+    Extracted because getting this wrong breaks feed parsing on *every*
+    successful request rather than only on failures, and it has to be right on
+    both line-ending conventions curl may emit.
+    """
+    marker = body.find("\r\n\r\n")
+    if marker != -1:
+        # The CRLF form is four characters, so the offset must be the length of
+        # the separator actually found; a hard-coded 2 leaves a stray CRLF on
+        # the front of the XML.
+        return body[marker + 4 :]
+    marker = body.find("\n\n")
+    return body[marker + 2 :] if marker != -1 else body
+
+
 def _fetch_feed_xml(url: str) -> str:
     curl = _find_curl()
     if curl is None:
@@ -121,6 +177,10 @@ def _fetch_feed_xml(url: str) -> str:
                 settings.arxiv_user_agent,
                 "--max-time",
                 str(CURL_TIMEOUT),
+                # Dump response headers so a refusal can carry arXiv's own
+                # Retry-After advice instead of being answered by our guess.
+                "-D",
+                "-",
                 "-w",
                 "\n%{http_code}",
                 url,
@@ -136,8 +196,11 @@ def _fetch_feed_xml(url: str) -> str:
         raise FeedFetchError(url, 0)
     body, _, status = proc.stdout.rpartition("\n")
     if not status.strip().isdigit() or int(status) != 200:
-        raise FeedFetchError(url, int(status) if status.strip().isdigit() else 0)
-    return body
+        code = int(status) if status.strip().isdigit() else 0
+        raise FeedFetchError(url, code, _parse_retry_after(body))
+    # -D - prepends the headers to the body; on success they must not be parsed
+    # as feed content.
+    return _strip_response_headers(body)
 
 
 def _entry_text(entry: ET.Element, tag: str, ns: str = _ATOM_NS) -> str:
@@ -209,27 +272,54 @@ async def _fetch_query(query: str, max_results: int, start: int = 0) -> list[Pap
     return [_entry_to_paper(e, fetched_at) for e in _parse_feed(xml_text)]
 
 
-async def search_arxiv(query: str, max_results: int = 25, start: int = 0) -> list[PaperMetadata]:
+def _backoff_for(exc: FeedFetchError, attempt: int) -> float:
+    """How long to wait after a refused request.
+
+    arXiv's own ``Retry-After`` wins when present: our exponential guess is only
+    a fallback, and guessing *shorter* than the server asked is precisely what
+    keeps an IP throttled.
+    """
+    if exc.retry_after is not None:
+        return exc.retry_after
+    return _RATE_LIMIT_BACKOFF_BASE * (2**attempt)
+
+
+async def search_arxiv(
+    query: str, max_results: int = 25, start: int = 0, max_attempts: int | None = None
+) -> list[PaperMetadata]:
     delay = settings.ARXIV_DELAY
-    for attempt in range(_RATE_LIMIT_ATTEMPTS):
+    attempts = max_attempts or _RATE_LIMIT_ATTEMPTS
+    for attempt in range(attempts):
         try:
             return await _fetch_query(query, max_results, start)
         except FeedFetchError as exc:
             # Transient failures (rate limits + no-response timeouts) get
-            # exponential backoff; hard HTTP errors fail fast.
-            if exc.status in _TRANSIENT_STATUS and attempt < _RATE_LIMIT_ATTEMPTS - 1:
-                await asyncio.sleep(_RATE_LIMIT_BACKOFF_BASE * (2**attempt))
+            # exponential backoff; hard HTTP errors fail fast. The ladder itself
+            # is unchanged: a single 429 can be transient, and giving up on the
+            # first one would lose recoverable results.
+            if exc.status in _TRANSIENT_STATUS and attempt < attempts - 1:
+                await asyncio.sleep(_backoff_for(exc, attempt))
                 continue
             raise
         except Exception:
-            if attempt < _RATE_LIMIT_ATTEMPTS - 1:
+            if attempt < attempts - 1:
                 await asyncio.sleep(delay * (attempt + 1))
             else:
                 raise
     return []
 
 
-async def search_many(queries: list[str], max_results_per_query: int = 25) -> dict[str, Any]:
+def _rate_limit_hint(retry_after: float | None) -> str:
+    if retry_after is not None:
+        return f"arXiv suggested waiting {retry_after:.0f}s"
+    return "arXiv rate-limited this network; try again in a few minutes"
+
+
+async def search_many(
+    queries: list[str],
+    max_results_per_query: int = 25,
+    max_attempts: int | None = None,
+) -> dict[str, Any]:
     all_papers: list[PaperMetadata] = []
     per_query: dict[str, list[PaperMetadata]] = {}
     errors: list[str] = []
@@ -237,15 +327,39 @@ async def search_many(queries: list[str], max_results_per_query: int = 25) -> di
         # Polite pacing between queries (arXiv asks for ~1 request per 3s).
         if i > 0:
             await asyncio.sleep(settings.ARXIV_DELAY)
+        rate_limited: _RateLimited | None = None
         try:
-            papers = await search_arxiv(query, max_results_per_query)
+            papers = await search_arxiv(query, max_results_per_query, max_attempts=max_attempts)
             per_query[query] = papers
             all_papers.extend(papers)
+        except FeedFetchError as exc:
+            # A refused status *after* the full retry ladder is not one more
+            # failed query; it means the host is throttling us. Flag it for the
+            # handler below instead of recording a lone error, because the
+            # remaining queries would burn the same ladder being refused.
+            if exc.status in _RATE_LIMIT_STATUS:
+                rate_limited = _RateLimited(exc.retry_after)
+            else:
+                errors.append(f"query='{query}': {exc}")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"query='{query}': {exc}")
+
+        if rate_limited is not None:
+            # Stop rather than issuing the rest of the fan-out into a wall: that
+            # adds minutes to a run that cannot succeed and keeps the IP
+            # throttled longer. The wait is reported so the caller can say when a
+            # retry would actually help.
+            hint = _rate_limit_hint(rate_limited.retry_after)
+            for skipped in queries[i:]:
+                errors.append(f"query='{skipped}': skipped, {hint}")
+            break
     return {
         "papers": all_papers,
         "per_query": per_query,
         "errors": errors,
         "raw_count": len(all_papers),
+        # An explicit flag, not a scan of the error strings: only a refused
+        # status means the host is throttling us, and a DNS blip or a 400 from
+        # our own malformed query must not be reported as a rate limit.
+        "rate_limited": rate_limited is not None,
     }

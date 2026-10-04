@@ -78,6 +78,7 @@ def test_generate_landscape_structure():
 
     assert landscape["topic"] == "RAG"
     assert "2 key papers" in landscape["overview"]
+    assert landscape["topic_overview"] == landscape["overview"]
     assert len(landscape["key_papers"]) == 2
     assert len(landscape["themes"]) == 1
     assert len(landscape["relationships"]) == 1
@@ -92,3 +93,12 @@ def test_generate_landscape_empty():
     assert landscape["topic"] == "RAG"
     assert landscape["key_papers"] == []
     assert landscape["current_directions"] == []
+
+
+def test_generate_landscape_includes_topic_overview():
+    insights = [make_insight("a", 2020, PaperRole.FOUNDATIONAL)]
+    landscape = generate_landscape(
+        "RAG", insights, [], [], [], [], topic_overview="Narrative about RAG."
+    )
+    assert landscape["topic_overview"] == "Narrative about RAG."
+    assert landscape["overview"] != landscape["topic_overview"]

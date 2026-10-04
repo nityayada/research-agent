@@ -16,8 +16,15 @@ def generate_landscape(
     relationships: list[Relationship],
     timeline: list[dict],
     reading_path: list[ReadingStep],
+    topic_overview: str | None = None,
 ) -> dict:
-    """Combine all mapping outputs into the final research landscape dict."""
+    """Combine all mapping outputs into the final research landscape dict.
+
+    ``topic_overview`` (a synthesized, reader-facing narrative) is stored as
+    ``"topic_overview"`` when provided; otherwise the field falls back to the
+    templated ``overview`` stats line so old runs and degraded runs stay
+    renderable.
+    """
     years = [i.year for i in insights if i.year is not None]
     year_span = f"{min(years)}-{max(years)}" if years else "unknown period"
 
@@ -57,6 +64,11 @@ def generate_landscape(
     return {
         "topic": topic,
         "overview": (
+            f"Research landscape for '{topic}': {len(insights)} key papers "
+            f"spanning {year_span}, grouped into {len(themes)} themes with "
+            f"{len(relationships)} mapped relationships."
+        ),
+        "topic_overview": topic_overview or (
             f"Research landscape for '{topic}': {len(insights)} key papers "
             f"spanning {year_span}, grouped into {len(themes)} themes with "
             f"{len(relationships)} mapped relationships."

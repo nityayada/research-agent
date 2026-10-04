@@ -124,6 +124,48 @@ def test_load_extraction_miss_returns_none(tmp_db):
         assert load_extraction(session, "nope", "2") is None
 
 
+def _legacy_tables(tmp_db):
+    Base.metadata.drop_all(bind=tmp_db)
+    with tmp_db.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE papers (id INTEGER PRIMARY KEY, paper_id TEXT, title TEXT)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE paper_insights (id INTEGER PRIMARY KEY, paper_id TEXT, title TEXT)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE llm_call_log (id INTEGER PRIMARY KEY, stage TEXT, status TEXT)"
+        )
+
+
+def test_migrate_additive_columns_adds_new_columns(tmp_db):
+    """A database created by an older generation gains the newer columns."""
+    from sqlalchemy import inspect
+
+    from research_agent.storage.db import _migrate_additive_columns
+
+    _legacy_tables(tmp_db)
+    _migrate_additive_columns(tmp_db)
+    inspector = inspect(tmp_db)
+    insight_cols = {c["name"] for c in inspector.get_columns("paper_insights")}
+    paper_cols = {c["name"] for c in inspector.get_columns("papers")}
+    log_cols = {c["name"] for c in inspector.get_columns("llm_call_log")}
+    assert {"why_selected", "selection_reason_json", "selection_signals_json", "architecture_components"} <= insight_cols
+    assert {"selection_reason_json", "selection_signals_json"} <= paper_cols
+    assert {"input_chars", "output_chars"} <= log_cols
+
+
+def test_migrate_additive_columns_is_idempotent(tmp_db):
+    from sqlalchemy import inspect
+
+    from research_agent.storage.db import _migrate_additive_columns
+
+    _legacy_tables(tmp_db)
+    for _ in range(2):
+        _migrate_additive_columns(tmp_db)
+    assert "architecture_components" in {c["name"] for c in inspect(tmp_db).get_columns("paper_insights")}
+
+
 def test_save_extraction_replaces_chunks_on_reparse(tmp_db):
     from research_agent.storage.db import load_extraction, save_extraction, session_scope
 
@@ -183,8 +225,11 @@ def test_log_llm_call_appends_observability_row(tmp_db):
 
 
 def test_analysis_version_constants_exist():
-    assert ANALYSIS_SCHEMA_VERSION == "1"
-    assert ANALYSIS_PROMPT_VERSION == "1"
+    # Version 3 is the architecture-graph generation: the extraction prompt,
+    # JSON schema, and insight model all gained figure provenance and a graph,
+    # so a version-2 analysis must not be reused.
+    assert ANALYSIS_SCHEMA_VERSION == "3"
+    assert ANALYSIS_PROMPT_VERSION == "3"
 
 
 def test_save_analysis_persists_complete_and_failed(tmp_db):
@@ -246,3 +291,63 @@ def test_save_analysis_persists_complete_and_failed(tmp_db):
         save_analysis(session, failed)
         retried = session.query(PaperModel).filter_by(paper_id="f").one()
         assert retried.retry_count == 2
+
+
+def test_future_work_roundtrips_and_defaults_empty(tmp_db):
+    """Author-stated future work must survive a save/load, and a paper that
+    states none must come back as [] — never as a model prediction."""
+    from research_agent.models.schemas import PaperAnalysisStatus, PaperInsight
+    from research_agent.storage.db import load_analysis, save_analysis, session_scope
+
+    stated = PaperInsight(
+        paper_id="stated",
+        title="Stated",
+        status=PaperAnalysisStatus.ANALYSIS_COMPLETE,
+        future_work=["scale to longer sequences", "test on lower-resource languages"],
+    )
+    silent = PaperInsight(
+        paper_id="silent",
+        title="Silent",
+        status=PaperAnalysisStatus.ANALYSIS_COMPLETE,
+    )
+    with session_scope() as session:
+        save_analysis(session, stated)
+        save_analysis(session, silent)
+    with session_scope() as session:
+        assert load_analysis(session, "stated").future_work == [
+            "scale to longer sequences",
+            "test on lower-resource languages",
+        ]
+        # absence is a real, distinguishable state, not a missing field
+        assert load_analysis(session, "silent").future_work == []
+
+
+def test_migration_adds_future_work_to_existing_rows(tmp_db):
+    """An insight row written before the column existed must load with an empty
+    list rather than raising — every other stored field keeps the same rule."""
+    from sqlalchemy import text
+
+    from research_agent.models.schemas import PaperAnalysisStatus, PaperInsight
+    from research_agent.storage.db import load_analysis, save_analysis, session_scope
+
+    with session_scope() as session:
+        save_analysis(
+            session,
+            PaperInsight(
+                paper_id="legacy",
+                title="Legacy",
+                status=PaperAnalysisStatus.ANALYSIS_COMPLETE,
+            ),
+        )
+        # simulate a pre-migration row: column absent entirely
+        session.execute(text("ALTER TABLE paper_insights DROP COLUMN future_work"))
+        session.commit()
+    with session_scope() as session:
+        from research_agent.storage.db import _migrate_additive_columns
+
+        _migrate_additive_columns(tmp_db)
+    with session_scope() as session:
+        loaded = load_analysis(session, "legacy")
+        assert loaded is not None
+        assert loaded.future_work == []
+        assert loaded.title == "Legacy"

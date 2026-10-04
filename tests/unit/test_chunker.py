@@ -1,6 +1,6 @@
 """Unit tests for section-aware chunking."""
 
-from research_agent.extraction.chunker import chunk_document
+from research_agent.extraction.chunker import chunk_document, join_line_break_hyphens
 
 
 def _parsed(pages: list[str], sections: list[dict] | None = None) -> dict:
@@ -76,3 +76,18 @@ def test_empty_and_missing_input_yields_no_chunks():
 def test_chunking_failure_returns_empty_not_raise():
     assert chunk_document({"text": None, "page_texts": None, "sections": None}, "x") == []
     assert chunk_document({"sections": [{"no": "offsets"}]}, "x") == []
+
+
+def test_join_line_break_hyphens_folds_pdf_word_splits():
+    assert join_line_break_hyphens("representa-\ntion model") == "representation model"
+    assert join_line_break_hyphens("no split here") == "no split here"
+    # A real hyphen followed by punctuation/uppercase stays untouched.
+    assert join_line_break_hyphens("well-\nKnown cases") == "well-\nKnown cases"
+
+
+def test_chunk_windows_keep_pdf_hyphen_joins_intact():
+    page = "we introduce a new language representa-\ntion model called BERT " * 4
+    chunks = chunk_document(_parsed([page]), "1810", target_chars=120, overlap_chars=30)
+    joined = "".join(c["text"] for c in chunks)
+    assert "representation" in joined
+    assert "representa-" not in joined

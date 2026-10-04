@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -22,6 +23,7 @@ except (AttributeError, TypeError, OSError):
     pass
 
 from research_agent.config.settings import settings
+from research_agent.extraction.figures import detect_figures
 from research_agent.models.schemas import PaperMetadata
 from research_agent.storage import db as store
 
@@ -37,7 +39,13 @@ CURL_TIMEOUT = 30
 # record shape changes; load_parsed_cache() rejects older generations so
 # stale records (e.g. the all-caps "sections" like BLEU/<EOS>) are re-parsed
 # instead of silently reused.
-EXTRACTOR_VERSION = "2"
+# "3" added detected figures (caption + text-layer labels + optional OCR) to the
+# parsed record, so v2 records are re-parsed rather than reused without them.
+# 4: figures may now carry vision_text read from the rendered crop by the
+# figure vision stage. Stored extractions are version-stamped and an older stamp
+# is treated as a miss, so bumping this is what lets an already-extracted paper
+# pick up the new labels instead of serving its cached figures forever.
+EXTRACTOR_VERSION = "4"
 
 # --- Section detection ----------------------------------------------------
 # The old rule (any standalone ALL-CAPS line <80 chars is a heading) matched
@@ -512,7 +520,6 @@ def parse_pdf(pdf_path: Path | str) -> dict:
     page_texts: list[str] = []
     rich_pages: list[list[dict]] = []
     tables: list[dict] = []
-    figures: list[dict] = []
     captions: list[str] = []
 
     for page_num in range(len(doc)):
@@ -524,15 +531,7 @@ def parse_pdf(pdf_path: Path | str) -> dict:
 
         blocks = page.get_text("dict")["blocks"]
         for block in blocks:
-            if block["type"] == 1:
-                figures.append(
-                    {
-                        "page": page_num + 1,
-                        "type": "image",
-                        "bbox": block["bbox"],
-                    }
-                )
-            elif block["type"] == 0:
+            if block["type"] == 0:
                 for line in block.get("lines", []):
                     for span in line.get("spans", []):
                         text_span = span["text"].strip()
@@ -547,8 +546,16 @@ def parse_pdf(pdf_path: Path | str) -> dict:
     for text in page_texts:
         for stripped in text.split("\n"):
             stripped = stripped.strip()
-            if stripped and (stripped.startswith(("Figure", "Fig.", "Table"))):
+            if stripped and stripped.startswith(("Figure", "Fig.", "Table")):
                 captions.append(stripped)
+
+    # Figures are best-effort and isolated: a document whose artwork cannot be
+    # measured still returns its full text, sections, and tables.
+    try:
+        figures = detect_figures(doc)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("figure detection failed for %s: %s", path.name, exc)
+        figures = []
 
     doc.close()
 
@@ -735,6 +742,27 @@ def _save_stored_extraction(paper: PaperMetadata, parsed: dict) -> None:
         _log.debug("SQLite extraction mirror skipped for %s: %s", paper.paper_id, exc)
 
 
+def _read_figure_vision(parsed: dict, pdf_path: Path) -> int:
+    """Fill in labels for figures whose text layer and OCR came up empty.
+
+    Never raises: a figure read that fails leaves the figure exactly as the two
+    free sources left it, which is the state it would be in with the feature
+    switched off. Losing a diagram's labels must not cost the paper its text.
+    """
+    from research_agent.extraction.figure_reader import (
+        enrich_figures_with_vision,
+        vision_configured,
+    )
+
+    if not vision_configured():
+        return 0
+    try:
+        return asyncio.run(enrich_figures_with_vision(parsed, str(pdf_path)))
+    except Exception as exc:  # noqa: BLE001
+        _log.info("figure vision pass skipped for %s: %s", pdf_path.name, exc)
+        return 0
+
+
 def process_paper(paper: PaperMetadata) -> dict:
     if not paper.pdf_url:
         raise ValueError(f"No PDF URL for paper {paper.paper_id}")
@@ -742,6 +770,12 @@ def process_paper(paper: PaperMetadata) -> dict:
     cached = load_parsed_cache(paper.paper_id)
     if cached is not None:
         cached["cached"] = True
+        # Mirror into SQLite when that copy is missing or parser-stale: the
+        # durable store is the source of truth for stored text (and everything
+        # that verifies against it, e.g. the evidence harness). Without this a
+        # paper served from the on-disk cache keeps an empty papers.full_text.
+        if _load_stored_extraction(paper.paper_id) is None:
+            _save_stored_extraction(paper, cached)
         return cached
 
     # Durable store second: a previous run's extraction (or an imported
@@ -773,6 +807,12 @@ def process_paper(paper: PaperMetadata) -> dict:
                     parsed["ocr_failed"] = True
 
             _stamp_provenance(parsed, pdf_path)
+            # Figure vision runs here, inside the temp-dir scope, because the
+            # crops are rendered from the PDF and arXiv's terms do not allow
+            # keeping it. process_paper is sync and reached via
+            # asyncio.to_thread, so this thread has no running loop and
+            # asyncio.run owns the event loop for the duration safely.
+            _read_figure_vision(parsed, pdf_path)
             parsed["cached"] = False
             save_parsed_cache(paper.paper_id, parsed)
             _save_stored_extraction(paper, parsed)
@@ -803,3 +843,9 @@ def extract_paper_document(parsed: dict) -> dict:
         "page_count": parsed.get("page_count", 0),
         "ocr_used": parsed.get("ocr_used", False),
     }
+
+
+def ocr_document_figures(doc) -> list[dict]:
+    """Detect a document's figures. Exposed for tests and callers holding a
+    fitz document; ``parse_pdf`` is the normal entry point."""
+    return detect_figures(doc)

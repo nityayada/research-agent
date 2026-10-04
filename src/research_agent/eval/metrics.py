@@ -168,3 +168,89 @@ def aggregate(scores: list[dict]) -> dict:
     return {key: sum(s[key] for s in scores) / len(scores) for key in keys} | {
         "topics": len(scores)
     }
+
+
+# What the vision stage recorded about a figure it was asked to read.
+# ``missing`` is not a status the pipeline writes: it is what a row stored before
+# the feature existed looks like, and counting it as "skipped" would report an
+# old run as a current failure.
+_VISION_STATUSES = ("ok", "empty", "no_crop", "skipped", "missing")
+
+# A figure this thin is the vision stage's actual target: the text layer and OCR
+# together hold almost nothing, so a diagram label is only recoverable by looking.
+# Eligibility deliberately calls the extraction helpers rather than repeating
+# their arithmetic, so this cannot drift away from the gate it is measuring.
+VISION_TEXT_GATE = 400
+
+
+def figure_vision_health(figures: list[dict], nodes: list[dict] | None = None) -> dict:
+    """Operational health of the figure-vision stage, plus its risk surface.
+
+    Answers whether the stage runs and how often it reads something, which is
+    the question an accuracy score is not needed for. It deliberately does *not*
+    claim to measure accuracy: nothing here compares a read label against an
+    independent ground truth, so a high ``ok`` rate means the model was reached
+    and returned text, not that the text was right.
+
+    ``nodes`` are serialized architecture nodes. Any carrying
+    ``verified_via == "figure_vision"`` rest solely on a model reading its own
+    output back, which is the only self-confirming evidence class in the system,
+    so those are counted and listed separately as ``vision_only_nodes``. Nodes
+    with no ``verified_via`` were stored before provenance was recorded and are
+    reported as ``nodes_unattributed`` rather than guessed into a bucket.
+
+    ``eligible_coverage`` is a ceiling, not a target: the extractor also stops
+    after ``FIGURE_VISION_MAX_FIGURES`` per paper, so a run can leave eligible
+    figures unread without anything failing.
+    """
+    from research_agent.extraction.figure_reader import (
+        figure_stored_text,
+        needs_vision_read,
+    )
+    counts = dict.fromkeys(_VISION_STATUSES, 0)
+    models: set[str] = set()
+    labels_read = 0
+    figures_with_labels = 0
+    eligible = 0
+
+    for figure in figures or []:
+        raw = figure.get("vision_status")
+        status = str(raw) if raw else "missing"
+        counts[status if status in counts else "missing"] += 1
+        model = figure.get("vision_model")
+        if model:
+            models.add(str(model))
+        text = str(figure.get("vision_text") or "").strip()
+        if text:
+            figures_with_labels += 1
+            labels_read += len([ln for ln in text.splitlines() if ln.strip()])
+        if needs_vision_read(figure_stored_text(figure)):
+            eligible += 1
+
+    node_list = nodes or []
+    vision_only = sorted(
+        str(n.get("name") or "")
+        for n in node_list
+        if n.get("verified_via") == "figure_vision"
+    )
+    attributed = sum(1 for n in node_list if n.get("verified_via"))
+
+    return {
+        "figures_total": len(figures or []),
+        "figures_eligible": eligible,
+        "figures_with_labels": figures_with_labels,
+        "labels_read": labels_read,
+        "mean_labels_per_read": (
+            round(labels_read / figures_with_labels, 2) if figures_with_labels else 0.0
+        ),
+        "status_counts": counts,
+        "ok_rate": round(counts["ok"] / len(figures), 4) if figures else 0.0,
+        "eligible_coverage": (
+            round(figures_with_labels / eligible, 4) if eligible else 0.0
+        ),
+        "models": sorted(models),
+        "vision_only_node_count": len(vision_only),
+        "vision_only_nodes": vision_only,
+        "nodes_total": len(node_list),
+        "nodes_unattributed": len(node_list) - attributed,
+    }

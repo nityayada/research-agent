@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 
 from research_agent.config.settings import settings
 from research_agent.llm.router import get_router
 from research_agent.models.schemas import PaperMetadata, PaperRole
+from research_agent.ranking.relevance import normalize_relevance
+from research_agent.storage import db as store
 
 _log = logging.getLogger(__name__)
 
@@ -13,6 +17,16 @@ _log = logging.getLogger(__name__)
 # can realistically win a parse-pool slot anyway. Cap the payload to the top
 # combined-score candidates; the rest simply keep their heuristic ordering.
 _RERANK_INPUT_CAP = 25
+
+# Bump either when the prompt/schema changes so stale cached classifications
+# are never reused (cache key includes both).
+_RERANK_PROMPT_VERSION = "1"
+_RERANK_SCHEMA_VERSION = "1"
+
+# Cheap-classification stage: keyed on (topic + candidate fingerprint +
+# prompt + schema + model/provider) exactly like extraction, so a repeat run
+# of the same topic reuses stored verdicts without fresh LLM calls.
+_RERANK_TASK = "rerank"
 
 _RERANK_PROMPT = """Given a research topic and a list of candidate papers, classify each paper by relevance and research role.
 
@@ -56,6 +70,25 @@ async def llm_rerank(
         for p in papers[: min(len(papers), _RERANK_INPUT_CAP)]
     ]
 
+    cache_key: str | None = None
+    if settings.LLM_CACHE_ENABLED:
+        fingerprint = hashlib.sha256(
+            json.dumps([(p.paper_id, p.title) for p in papers]).encode("utf-8")
+        ).hexdigest()
+        cache_key = store.result_cache_key(
+            _RERANK_TASK,
+            model=settings.LLM_MODEL,
+            provider=settings.LLM_PROVIDER or "groq",
+            prompt_version=_RERANK_PROMPT_VERSION,
+            schema_version=_RERANK_SCHEMA_VERSION,
+            extra=f"{topic}\x1f{fingerprint}",
+        )
+        cached = store.get_cached_result(cache_key)
+        if isinstance(cached, list):
+            _apply_classification(cached, papers)
+            _log.info("rerank: reused stored classification for %d paper(s)", len(cached))
+            return _scored(papers, top_k)
+
     try:
         result, _prov = await client.complete_json(
             messages=[
@@ -66,7 +99,7 @@ async def llm_rerank(
                 {
                     "role": "user",
                     "content": _RERANK_PROMPT.format(
-                        topic=topic, papers_json=__import__("json").dumps(papers_json, indent=2)
+                        topic=topic, papers_json=json.dumps(papers_json, indent=2)
                     ),
                 },
             ],
@@ -94,7 +127,7 @@ async def llm_rerank(
                     "required": ["paper_id", "relevance", "role", "reason"],
                 },
             },
-            max_tokens=4096,
+            max_tokens=settings.LLM_CLASSIFICATION_MAX_TOKENS,
             temperature=0.2,
             stage="rerank",
         )
@@ -106,19 +139,15 @@ async def llm_rerank(
             # Some providers/models wrap the array (e.g. {"papers": [...]}).
             items = next((v for v in result.values() if isinstance(v, list)), [])
 
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            paper_id = item.get("paper_id", "")
-            for paper in papers:
-                if paper.paper_id == paper_id:
-                    paper.llm_relevance = item.get("relevance")
-                    try:
-                        paper.llm_role = PaperRole(item.get("role", "application"))
-                    except ValueError:
-                        paper.llm_role = PaperRole.APPLICATION
-                    paper.llm_reason = item.get("reason", "")
-                    break
+        if cache_key is not None:
+            store.store_cached_result(
+                cache_key,
+                task=_RERANK_TASK,
+                result=items,
+                model=settings.LLM_MODEL,
+                provider=settings.LLM_PROVIDER or "groq",
+            )
+        _apply_classification(items, papers)
 
     except Exception as exc:  # noqa: BLE001
         _log.warning(
@@ -126,10 +155,40 @@ async def llm_rerank(
             f"{type(exc).__name__}: {exc}",
         )
 
+    return _scored(papers, top_k)
+
+
+def _apply_classification(items: list, papers: list[PaperMetadata]) -> None:
+    """Overlay stored/fresh role + relevance verdicts onto the paper objects."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        paper_id = item.get("paper_id", "")
+        for paper in papers:
+            if paper.paper_id == paper_id:
+                relevance = normalize_relevance(item.get("relevance"))
+                if relevance is None and item.get("relevance") is not None:
+                    _log.warning(
+                        "rerank: unusable relevance %r for %s; treating as unjudged",
+                        item.get("relevance"),
+                        paper_id or paper.paper_id,
+                    )
+                # An unusable verdict becomes None ("no judgement"), never 0.0:
+                # a real 0.0 participates in the relevance floor, so a malformed
+                # value must not be laundered into a score that filters papers.
+                paper.llm_relevance = relevance
+                try:
+                    paper.llm_role = PaperRole(item.get("role", "application"))
+                except ValueError:
+                    paper.llm_role = PaperRole.APPLICATION
+                paper.llm_reason = item.get("reason", "")
+                break
+
+
+def _scored(papers: list[PaperMetadata], top_k: int) -> list[PaperMetadata]:
     scored = sorted(
         papers,
         key=lambda p: p.llm_relevance if p.llm_relevance is not None else 0.0,
         reverse=True,
     )
-
     return scored[:top_k]

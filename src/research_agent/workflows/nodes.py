@@ -9,16 +9,23 @@ from research_agent.discovery.arxiv_client import search_many
 from research_agent.discovery.citation_client import enrich_citations
 from research_agent.discovery.dedup import deduplicate
 from research_agent.discovery.query_expansion import expand_queries
+from research_agent.extraction.analysis_cache import (
+    analysis_cache_key,
+    load_cached_insight,
+    store_cached_insight,
+)
 from research_agent.extraction.chunker import chunk_document
+from research_agent.extraction.graph_extractor import graph_digest_budget
 from research_agent.extraction.paper_extractor import (
     ExtractionInvalidError,
     build_analysis_digest,
     build_failed_insight,
     extract_insights,
+    extraction_digest_budget,
     select_deep_pass_sections,
     validate_insights,
 )
-from research_agent.extraction.pdf_processor import process_paper
+from research_agent.extraction.pdf_processor import EXTRACTOR_VERSION, process_paper
 from research_agent.llm.client import is_llm_degraded
 from research_agent.llm.router import LLMAllModelsFailed
 from research_agent.mapping.landscape import generate_landscape
@@ -32,8 +39,17 @@ from research_agent.models.schemas import (
     PaperMetadata,
     RunStatus,
 )
-from research_agent.ranking.pipeline import rank_papers, select_final_papers
+from research_agent.ranking.pipeline import (
+    annotate_selected_insights,
+    annotate_selection,
+    build_corpus_context,
+    is_usable_insight,
+    rank_papers,
+    resolve_corpus_limits,
+    select_final_papers,
+)
 from research_agent.storage import db as store
+from research_agent.synthesis.topic_overview import generate_topic_overview
 from research_agent.workflows.state import ResearchWorkflowState
 
 _log = logging.getLogger(__name__)
@@ -46,9 +62,24 @@ def _errors(state: ResearchWorkflowState) -> list[str]:
     return list(state.get("errors", []))
 
 
+def _is_paper_mode(state: ResearchWorkflowState) -> bool:
+    """True when the query named one specific paper (see discovery.exact_match)."""
+    return state.get("run_mode") == "paper"
+
+
 async def expand_queries_node(state: ResearchWorkflowState) -> dict:
     topic = state.get("topic", "")
     errors = _errors(state)
+    if _is_paper_mode(state):
+        # The query is already a paper title: there is nothing to expand. The
+        # LLM call is skipped outright — its only job is inventing search
+        # variants for a *field* query, and every variant here is off-topic by
+        # construction.
+        return {
+            "expanded_queries": [topic],
+            "canonical_titles": [],
+            "errors": errors,
+        }
     try:
         expanded = await expand_queries(topic)
         queries = expanded.get("queries", [])
@@ -92,6 +123,22 @@ _EMPTY_RESULT = {"papers": [], "raw_count": 0, "errors": []}
 
 async def discover_node(state: ResearchWorkflowState) -> dict:
     topic = state.get("topic", "")
+    if _is_paper_mode(state):
+        # The exact-match lookup already fetched and seeded this paper before
+        # the run started; there is nothing left to discover. Return no
+        # candidate key at all so the seeded list passes through untouched.
+        candidates = state.get("candidate_papers", [])
+        meta = dict(state.get("run_metadata", {}))
+        meta.update(
+            {
+                "raw_count": len(candidates),
+                "candidate_count": len(candidates),
+                "canonical_count": sum(1 for p in candidates if p.is_canonical),
+                "removed_count": 0,
+                "mode": "paper",
+            }
+        )
+        return {"run_metadata": meta, "errors": _errors(state)}
     queries = state.get("expanded_queries", []) or [topic]
     canonical_titles = state.get("canonical_titles", [])
     title_queries = [f'ti:"{topic}"'] if topic else []
@@ -184,32 +231,112 @@ def _enforce_cap(papers: list[PaperMetadata], cap: int) -> list[PaperMetadata]:
 async def rank_node(state: ResearchWorkflowState) -> dict:
     candidates = state.get("candidate_papers", [])
     topic = state.get("topic", "")
+    # Resolved from run_mode rather than read from the global setting, so a
+    # single-paper run gets a one-paper pool and a field run gets a superset
+    # wide enough to still fill its final count after failures.
+    parse_pool_size, _ = resolve_corpus_limits(state.get("run_mode"))
     try:
         # Rank a superset (parse pool) so PDF/OCR failures later can't shrink
-        # the final landscape below FINAL_PAPER_COUNT.
-        pool = await rank_papers(candidates, topic, top_n=settings.PARSE_POOL_COUNT)
+        # the final landscape below the final count.
+        if _is_paper_mode(state):
+            # One paper, already chosen by exact title: reranking it against the
+            # title that *is* it would burn an LLM call to learn nothing.
+            pool = list(candidates)
+            floor_stats = {
+                "relevance_floor": 0.0,
+                "candidates_passed": len(pool),
+                "candidates_filtered": 0,
+            }
+        else:
+            floor_stats = {}
+            pool = await rank_papers(
+                candidates, topic, top_n=parse_pool_size, stats=floor_stats
+            )
         # Canonical titles (milestone/founding papers) were explicitly requested
         # by the resourced query; guarantee them a parse slot even if keyword
         # relevance ranked them low. The cap is enforced after (evicting the
         # lowest-ranked non-canonical papers) so the pool never exceeds
-        # PARSE_POOL_COUNT.
+        # parse_pool_size.
         pool_ids = {p.paper_id for p in pool}
         for candidate in candidates:
             if candidate.is_canonical and candidate.paper_id not in pool_ids:
                 pool.append(candidate)
                 pool_ids.add(candidate.paper_id)
-        pool = _enforce_cap(pool, settings.PARSE_POOL_COUNT)
+        pool = _enforce_cap(pool, parse_pool_size)
         meta = dict(state.get("run_metadata", {}))
         meta.update(
             {"ranked_count": len(pool), "selected_count": len(pool), "parse_pool": len(pool)}
         )
+        meta.update(floor_stats)
+        errors = _errors(state)
+        if candidates and not pool:
+            searched = state.get("expanded_queries", []) or [topic]
+            tried = "; ".join(searched[:6])
+            # "Nothing was relevant" and "we could not tell whether anything was
+            # relevant" are different failures and must not share one message. A
+            # malformed verdict used to raise inside apply_relevance_floor, land
+            # in the except below, and leave the pool empty — so a run whose
+            # scoring had simply broken was reported to the user as a confident
+            # claim that arXiv held no relevant papers. Only claim irrelevance
+            # when candidates really were scored and really were all too low.
+            scored_then_filtered = (floor_stats.get("candidates_filtered") or 0) > 0
+            if scored_then_filtered:
+                errors = [
+                    *errors,
+                    (
+                        f"rank: no candidate cleared the relevance bar for {topic!r} "
+                        f"(searched: {tried})"
+                    ),
+                ]
+                meta["no_relevant_papers"] = True
+            else:
+                # Candidates existed and none were dropped for being off-topic,
+                # so the empty pool is a selection or scoring problem, not a
+                # relevance verdict. Fall back to the heuristic order rather than
+                # reporting a verdict that was never reached.
+                pool = _enforce_cap(list(candidates), parse_pool_size)
+                meta.update(
+                    {
+                        "ranked_count": len(pool),
+                        "selected_count": len(pool),
+                        "parse_pool": len(pool),
+                    }
+                )
+                errors = [
+                    *errors,
+                    (
+                        f"rank: relevance scoring produced no usable verdict for "
+                        f"{topic!r}; kept the top {len(pool)} candidate(s) by "
+                        f"retrieval score instead (searched: {tried})"
+                    ),
+                ]
+                meta["relevance_scoring_degraded"] = True
         return {
             "ranked_papers": pool,
             "selected_papers": pool,
             "run_metadata": meta,
+            "errors": errors,
         }
     except Exception as exc:  # noqa: BLE001
         return {"errors": [*_errors(state), f"rank: {exc}"]}
+
+
+def _persist_figures(paper_id: str, figures: list[dict]) -> None:
+    """Store a paper's figure records (captions, page numbers, OCR text).
+
+    Saved here, at parse time, rather than with the analysis: figures are
+    produced by parsing and are useful on their own — the evidence panel must
+    still be able to show that a figure existed and whose labels were
+    unreadable when the extraction call failed. Never fatal; a storage problem
+    costs the figure panel, not the paper.
+    """
+    if not figures:
+        return
+    try:
+        with store.session_scope() as session:
+            store.save_figures(session, paper_id, figures, EXTRACTOR_VERSION)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("figure store skipped for %s: %s", paper_id, exc)
 
 
 async def parse_node(state: ResearchWorkflowState) -> dict:
@@ -232,9 +359,24 @@ async def parse_node(state: ResearchWorkflowState) -> dict:
         except Exception as exc:  # noqa: BLE001
             _log.warning("chunking failed for %s: %s", paper.paper_id, exc)
             chunks = []
+        _persist_figures(paper.paper_id, parsed.get("figures") or [])
         # One budgeted, section-aware digest per paper (abstract -> method ->
         # results -> conclusion) replaces the old blind 3000-char truncation.
-        digest = build_analysis_digest(chunks)
+        #
+        # Sized to the LARGEST of the two per-paper request budgets: the graph
+        # call is a single-purpose request with a small schema, so it can carry
+        # far more paper than the field-extraction call can. Digest selection is
+        # deterministic and round-robin across sections, so the extraction call
+        # truncates this same digest to its own smaller budget and still gets a
+        # balanced sample — the extra text costs only the graph call.
+        figures = parsed.get("figures")
+        digest = build_analysis_digest(
+            chunks,
+            budget_chars=max(
+                extraction_digest_budget(figures),
+                graph_digest_budget(figures),
+            ),
+        )
         return (
             paper.paper_id,
             {
@@ -250,6 +392,11 @@ async def parse_node(state: ResearchWorkflowState) -> dict:
                 "digest": digest["digest"],
                 "digest_chunk_ids": digest["chunk_ids"],
                 "digest_coverage": digest["coverage"],
+                # Figure records (captions + OCR text) detected during parsing.
+                # Without these in the doc dict the extraction step saw no
+                # figures at all, so every figure-sourced claim was silently
+                # unavailable despite the parser having produced them.
+                "figures": parsed.get("figures") or [],
                 "page_count": parsed.get("page_count", 0),
                 "ocr_used": parsed.get("ocr_used", False),
                 "cached_extraction": parsed.get("cached", False),
@@ -298,6 +445,18 @@ def _worst_attempt_category(attempts: list[dict]) -> str:
     return FailureCategory.UNKNOWN.value
 
 
+def _save_analysis_only(insight: PaperInsight) -> None:
+    """Persist an already-complete analysis without an extra observability
+    row. Used when a stored analysis is amended in place (e.g. selection
+    metadata annotated after extraction) — never counts as a retry attempt.
+    Never fatal."""
+    try:
+        with store.session_scope() as session:
+            store.save_analysis(session, insight, attempt=False)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("analysis re-save skipped for %s: %s", insight.paper_id, exc)
+
+
 def _persist_analysis(insight: PaperInsight, attempts: int = 1) -> None:
     """Store the (complete or failed) analysis + one observability row. Never
     fatal: the in-memory result always survives a store failure."""
@@ -341,14 +500,58 @@ async def _extract_one(
         if isinstance(s, dict) and s.get("content")
     }
     deep_sections = select_deep_pass_sections(sections) if deep_pass else []
+    # Stored figure records for this paper. They go into the same extraction
+    # call as the text digest and are re-read by the validator to check any
+    # figure-sourced claim, so no extra LLM call is spent on them.
+    figures = doc.get("figures") or []
+
+    # Deterministic DB-backed cache: reuse a stored COMPLETE full-text analysis
+    # when the paper content hash + prompt/schema versions + model/provider all
+    # match the current run (see extraction/analysis_cache.py). A repeated
+    # topic therefore avoids burning new LLM quota on already-analyzed papers.
+    cache_key: str | None = None
+    if settings.LLM_CACHE_ENABLED and scope == "full_text":
+        cache_key = analysis_cache_key(
+            paper_id,
+            doc.get("pdf_sha256"),
+            model=settings.LLM_MODEL,
+            provider=settings.LLM_PROVIDER or "groq",
+            scope=scope,
+            deep_pass=deep_pass,
+        )
+        cached = load_cached_insight(cache_key)
+        if cached is not None:
+            _persist_analysis(cached)
+            problems = [
+                (
+                    f"cached {paper_id}: reused stored analysis "
+                    f"({cached.provider}/{cached.model})"
+                )
+            ]
+            _log.info(
+                "%s | extraction=cached | analysis=%s | model=%s/%s | "
+                "cached_extraction=%s",
+                paper_id,
+                cached.status.value,
+                cached.provider,
+                cached.model,
+                cached_extraction,
+            )
+            return cached, problems
 
     def _fail(error: str, category: str, attempts: int = 1) -> tuple[object, list[str]]:
         failed = build_failed_insight(paper, error, category)
+        # Quota exhaustion is a known, retryable cause — mark the paper
+        # DEGRADED (not a generic FAILED) so the run's status math and the UI
+        # say exactly why full-text analysis is missing.
+        if category == FailureCategory.QUOTA_EXHAUSTED.value:
+            failed.status = PaperAnalysisStatus.ANALYSIS_DEGRADED
         _persist_analysis(failed, attempts=attempts)
         _log.info(
-            "%s | extraction=%s | analysis=failed | reason=%s | cached_extraction=%s",
+            "%s | extraction=%s | analysis=%s | reason=%s | cached_extraction=%s",
             paper_id,
             "success" if text.strip() else "no_text",
+            failed.status.value,
             category,
             cached_extraction,
         )
@@ -372,6 +575,7 @@ async def _extract_one(
             scope=scope,
             section_texts=section_texts or None,
             deep_pass_sections=deep_sections or None,
+            figures=figures,
         )
     except LLMAllModelsFailed as exc:
         category = _worst_attempt_category(exc.attempts)
@@ -381,9 +585,11 @@ async def _extract_one(
         return _fail(str(exc)[:300], FailureCategory.MALFORMED_JSON.value)
     except Exception as exc:  # noqa: BLE001
         return _fail(f"{type(exc).__name__}: {exc}"[:300], FailureCategory.UNKNOWN.value)
-    for problem in validate_insights(insight):
+    for problem in validate_insights(insight, figures=figures):
         problems.append(f"validate {paper_id}: {problem}")
     _persist_analysis(insight)
+    if cache_key is not None and insight.status == PaperAnalysisStatus.ANALYSIS_COMPLETE:
+        store_cached_insight(cache_key, insight)
     _log.info(
         "%s | extraction=%s | analysis=%s | model=%s/%s | cached_extraction=%s",
         paper_id,
@@ -403,10 +609,13 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
     pairs = [
         (papers[doc["paper_id"]], doc) for doc in documents if doc.get("paper_id", "") in papers
     ]
-    # Concurrent LLM calls (bounded): 16 serial extractions previously meant
-    # one slow response stalled the whole stage. Low concurrency keeps output
-    # tokens per minute under provider tier limits (e.g. Groq on_demand OTPM).
-    semaphore = asyncio.Semaphore(3)
+    # Concurrent LLM calls (bounded, configurable): 16 serial extractions
+    # previously meant one slow response stalled the whole stage. Low
+    # concurrency keeps output tokens per minute under provider tier limits
+    # (e.g. Groq on_demand OTPM). LLM_PER_PAPER_DELAY_MS optionally paces a
+    # large batch against a steady-state quota budget.
+    semaphore = asyncio.Semaphore(settings.LLM_MAX_CONCURRENT_ANALYSES)
+    delay_s = max(0.0, settings.LLM_PER_PAPER_DELAY_MS / 1000)
     # Optional deep pass for the top-ranked papers (config-gated, default off).
     deep_ids: set[str] = set()
     top_n = settings.LLM_DEEP_PASS_TOP_N or 0
@@ -419,6 +628,8 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
         doc: dict,
     ) -> tuple[object | None, list[str]]:
         async with semaphore:
+            if delay_s:
+                await asyncio.sleep(delay_s)
             return await _extract_one(paper, doc, deep_pass=paper.paper_id in deep_ids)
 
     insights: list = []
@@ -432,6 +643,11 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
             if status_value != PaperAnalysisStatus.ANALYSIS_COMPLETE.value:
                 failed_ids.append(insight.paper_id)
     meta = dict(state.get("run_metadata", {}))
+    degraded_count = sum(
+        1
+        for i in insights
+        if _status_value(i) == PaperAnalysisStatus.ANALYSIS_DEGRADED.value
+    )
     if failed_ids:
         # failed_papers means "no usable analysis", not just "parse crashed" —
         # a paper that parsed fine but failed LLM analysis belongs here too.
@@ -442,6 +658,12 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
             f"({', '.join(sorted(failed_ids)[:8])}); retry analysis without "
             "re-downloading once the cause is fixed"
         )
+        if degraded_count:
+            errors.append(
+                "llm-quota: LLM quota was exhausted during extraction — "
+                f"{degraded_count} paper(s) have degraded abstract-only "
+                "summaries instead of full-text analysis"
+            )
     elif is_llm_degraded() and insights:
         errors.append(
             "llm-degraded: LLM quota was exhausted during extraction; papers have "
@@ -455,16 +677,22 @@ def _usable_insight(insight: object) -> bool:
     """True only for genuinely complete full-text analyses.
 
     Failed/abstract-only records are honest placeholders, never occupants of
-    a final slot when a complete insight is available.
+    a final slot when a complete insight is available. Delegates to the shared
+    definition so selection, corpus accounting, and the canonical backfill can
+    never disagree about which papers are real.
     """
-    status = getattr(insight, "status", None)
-    status_value = status.value if isinstance(status, PaperAnalysisStatus) else status
-    if status_value != PaperAnalysisStatus.ANALYSIS_COMPLETE.value:
-        return False
-    if getattr(insight, "source_scope", "full_text") != "full_text":
-        return False
-    required = ("problem", "research_question", "key_idea", "method", "architecture")
-    return all(bool(getattr(insight, field, "")) for field in required)
+    return is_usable_insight(insight)
+
+
+def _has_substantive_insight(insights: list[PaperInsight]) -> bool:
+    """True when at least one real full-text analysis exists.
+
+    `if not insights` was the old guard, and a run that produced only
+    abstract-level placeholders passed it — so themes/overview were synthesized
+    from titles and snippets and rendered as a confident-looking page. This
+    asks the real question: did anything substantive get read?
+    """
+    return any(_usable_insight(i) for i in insights)
 
 
 def _failed_canonical_insight(paper: PaperMetadata, reason: str) -> PaperInsight:
@@ -499,7 +727,17 @@ async def select_node(state: ResearchWorkflowState) -> dict:
         insights = state.get("paper_insights", [])
         papers_by_id = {p.paper_id: p for p in state.get("selected_papers", [])}
         all_insights_by_id = {i.paper_id: i for i in insights}
-        selected, selected_insights = select_final_papers(insights, papers_by_id)
+        # diversity_reasons records, per paper, the actual selection force that
+        # won its slot (diversity / rank_fill / top_up) so selection_reason is
+        # grounded in the real pass.
+        diversity_reasons: dict[str, str] = {}
+        parse_pool_size, final_count = resolve_corpus_limits(state.get("run_mode"))
+        selected, selected_insights = select_final_papers(
+            insights,
+            papers_by_id,
+            final_count=final_count,
+            diversity_reasons=diversity_reasons,
+        )
         selected_ids = {p.paper_id for p in selected}
         errors = _errors(state)
 
@@ -538,11 +776,13 @@ async def select_node(state: ResearchWorkflowState) -> dict:
         # Order: canonical/milestone papers first (by citations), then the rest
         # by combined score — so the overview and sidebar lead with the most
         # important papers.
-        target = settings.FINAL_PAPER_COUNT
+        # In paper mode the query named one paper: the answer is that paper, so
+        # the target is 1 and no top-up can dilute it with look-alike titles.
+        target = final_count
         if len(selected) > target:
             # Canonical guarantee above can push past the cap; evict the
             # lowest-ranked non-canonical papers so the UI never shows more
-            # than FINAL_PAPER_COUNT. Insights stay aligned via paper_id.
+            # than the mode's final count. Insights stay aligned via paper_id.
             selected = _enforce_cap(selected, target)
             keep_ids = {p.paper_id for p in selected}
             selected_insights = [i for i in selected_insights if i.paper_id in keep_ids]
@@ -550,6 +790,16 @@ async def select_node(state: ResearchWorkflowState) -> dict:
             ordered = sorted(zip(selected, selected_insights), key=lambda t: _final_key(t[0]))
             selected = [p for p, _ in ordered]
             selected_insights = [i for _, i in ordered]
+
+        # Ground why each paper made the final set from the real rank/select
+        # data, then mirror it onto the insights (persists with the analysis).
+        annotate_selection(selected, reasons=diversity_reasons)
+        annotate_selected_insights(selected, selected_insights)
+        # Selection fields are annotated after extraction, so re-save the final
+        # insights to keep the DB as single source of truth. Cached-hits reuse
+        # this path too (fresh extraction rows are amended in place).
+        for insight in selected_insights:
+            _save_analysis_only(insight)
 
         meta = dict(state.get("run_metadata", {}))
         meta.update({"selected_count": len(selected)})
@@ -560,9 +810,22 @@ async def select_node(state: ResearchWorkflowState) -> dict:
             else:
                 reason = f"only {len(insights)} paper(s) produced insights"
             errors.append(f"select: {len(selected)}/{target} papers available ({reason})")
+        # Built last, from the final set: the canonical backfill and the cap
+        # eviction both change which papers exist, so an earlier corpus would
+        # report a count that no longer matches what the landscape can cite.
+        corpus = build_corpus_context(
+            state.get("run_mode"),
+            selected,
+            selected_insights,
+            parse_pool_size=parse_pool_size,
+        )
+        meta["corpus_size"] = corpus.corpus_size
+        meta["corpus_tier"] = corpus.tier.value
+        meta["corpus_mode"] = corpus.mode.value
         return {
             "selected_papers": selected,
             "paper_insights": selected_insights,
+            "corpus_context": corpus,
             "run_metadata": meta,
             "errors": errors,
         }
@@ -572,6 +835,11 @@ async def select_node(state: ResearchWorkflowState) -> dict:
 
 async def map_node(state: ResearchWorkflowState) -> dict:
     insights = state.get("paper_insights", [])
+    if _is_paper_mode(state):
+        # Themes and relationships describe a *set* of papers. With one paper
+        # there is nothing to relate, and asking anyway spends two LLM calls to
+        # manufacture a taxonomy around a single document.
+        return {"themes": [], "relationships": []}
     try:
         theme_errors: list[str] = []
         rel_errors: list[str] = []
@@ -580,8 +848,10 @@ async def map_node(state: ResearchWorkflowState) -> dict:
             detect_relationships(insights, errors=rel_errors),
         )
         out: dict = {"themes": themes, "relationships": relationships}
-        # A silent fallback here rendered theme "general" + 0 relationships;
-        # record why so the UI shows the cause, not the symptom.
+        # Both stages now return an empty set on failure instead of a
+        # manufactured one, so these errors are the only signal that anything
+        # was lost -- and they are what distinguishes "found nothing" from
+        # "could not look".
         errs = [
             *[f"map/themes: {e}" for e in theme_errors],
             *[f"map/relationships: {e}" for e in rel_errors],
@@ -590,7 +860,19 @@ async def map_node(state: ResearchWorkflowState) -> dict:
             out["errors"] = [*_errors(state), *errs]
         return out
     except Exception as exc:  # noqa: BLE001
-        return {"errors": [*_errors(state), f"map: {exc}"]}
+        # An exception here takes out both stages at once, and it is recorded
+        # against BOTH prefixes. A bare "map: ..." matched neither
+        # map/themes nor map/relationships, so landscape_node read it as two
+        # clean stages and reported the run complete with zero themes and zero
+        # relationships -- the exact silent facade this pipeline must not ship.
+        detail = f"{type(exc).__name__}: {exc}"
+        return {
+            "errors": [
+                *_errors(state),
+                f"map/themes: mapping stage failed, no themes were produced ({detail})",
+                f"map/relationships: mapping stage failed, no relationships were produced ({detail})",
+            ]
+        }
 
 
 async def timeline_node(state: ResearchWorkflowState) -> dict:
@@ -634,6 +916,42 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
         themes = state.get("themes", [])
         relationships = state.get("relationships", [])
         errors = _errors(state)
+        # Nothing was actually read. Synthesizing an overview from titles and
+        # snippets is how a nonsense query ("Nitya") produced a confident-looking
+        # AI-agent landscape with no papers behind it. Skip the synthesis and
+        # report the failure honestly, naming the queries that were tried.
+        substantive = _has_substantive_insight(insights)
+        searched = state.get("expanded_queries", []) or [state.get("topic", "")]
+        if not substantive:
+            errors = [
+                *errors,
+                (
+                    "landscape: no paper analysis cleared the relevance bar for "
+                    f"{state.get('topic', '')!r}; tried {len(searched)} search "
+                    f"quer{'y' if len(searched) == 1 else 'ies'}"
+                ),
+            ]
+            topic_overview = None
+        else:
+            # The corpus context carries the sample size and mode, so the
+            # overview can state what it is based on and refuse synthesis when
+            # there is only one source. Claim-level losses are collected here
+            # rather than logged, so the UI can explain a thin overview.
+            claim_errors: list[str] = []
+            topic_overview = await generate_topic_overview(
+                state.get("topic", ""),
+                insights,
+                themes,
+                relationships,
+                state.get("timeline", []),
+                state.get("reading_path", []),
+                corpus=state.get("corpus_context"),
+                errors=claim_errors,
+            )
+            if claim_errors:
+                # Prefixed here so the run's error list stays attributable to a
+                # stage, matching the map/themes and map/relationships entries.
+                errors = [*errors, *(f"landscape/overview: {e}" for e in claim_errors)]
         landscape = generate_landscape(
             state.get("topic", ""),
             insights,
@@ -641,6 +959,7 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             relationships,
             state.get("timeline", []),
             state.get("reading_path", []),
+            topic_overview=topic_overview,
         )
         complete = [i for i in insights if _complete_fulltext(i)]
         abstract_only = [
@@ -649,11 +968,19 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             if _status_value(i) == PaperAnalysisStatus.ANALYSIS_COMPLETE.value
             and not _complete_fulltext(i)
         ]
+        degraded = [
+            i
+            for i in insights if _status_value(i) == PaperAnalysisStatus.ANALYSIS_DEGRADED.value
+        ]
         failed = [
             i for i in insights if _status_value(i) == PaperAnalysisStatus.ANALYSIS_FAILED.value
         ]
         theme_errors = [e for e in errors if e.startswith("map/themes")]
         rel_errors = [e for e in errors if e.startswith("map/relationships")]
+        # Claims the overview could not use, reported like any other stage
+        # error: a one-sentence overview is otherwise indistinguishable from a
+        # model that simply had little to say.
+        overview_errors = [e for e in errors if e.startswith("landscape/overview")]
 
         def _stage(items: list, stage_errors: list[str]) -> str:
             # A stage that ran cleanly succeeded even when legitimately empty
@@ -665,15 +992,42 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
 
         themes_state = _stage(themes, theme_errors)
         rels_state = _stage(relationships, rel_errors)
+        # An overview that never materialized does NOT downgrade the run: the
+        # templated overview line still renders, which is the contract
+        # generate_topic_overview documents. What does matter is an overview
+        # that came back thinner than the model offered, because that is the
+        # signal that claims failed their anchors.
+        overview_state = (
+            "unavailable"
+            if topic_overview is None
+            else ("partial" if overview_errors else "complete")
+        )
+        # A quota-exhausted run is DEGRADED (not complete) even when some
+        # papers analyzed before the limit hit — the user must never see an
+        # all-clear banner for an incomplete analysis.
+        analysis_degraded = bool(degraded) or is_llm_degraded()
         meta = dict(state.get("run_metadata", {}))
         if not complete:
             overall = RunStatus.FAILED
         elif (
-            len(complete) < len(selected) or themes_state != "complete" or rels_state != "complete"
+            analysis_degraded
+            or len(complete) < len(selected)
+            or themes_state != "complete"
+            or rels_state != "complete"
+            # "unavailable" is excluded on purpose: the deterministic line is
+            # still shown, and an LLM outage is already reported through
+            # analysis_degraded.
+            or overview_state == "partial"
         ):
             overall = RunStatus.PARTIAL
         else:
             overall = RunStatus.COMPLETE
+        if failed:
+            analysis_stage = "failed"
+        elif analysis_degraded:
+            analysis_stage = "degraded"
+        else:
+            analysis_stage = "complete"
         pipeline_status = {
             "raw_count": meta.get("raw_count", 0),
             "candidate_count": meta.get("candidate_count", 0),
@@ -681,10 +1035,13 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             "selected_count": len(selected),
             "parsed_count": meta.get("parsed_count", 0),
             "analyses_complete": len(complete),
+            "analyses_degraded": len(degraded),
             "analyses_abstract_only": len(abstract_only),
             "analyses_failed": len(failed),
+            "analysis_stage": analysis_stage,
             "themes": themes_state,
             "relationships": rels_state,
+            "overview": overview_state,
             "overall": overall.value,
         }
         meta.update(
@@ -692,9 +1049,26 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
                 "status": "completed",
                 "overall": overall.value,
                 "pipeline_status": pipeline_status,
+                "mode": state.get("run_mode", "field"),
             }
         )
-        return {"research_landscape": landscape, "run_metadata": meta}
+        if not substantive:
+            # The graph finished, so `status` stays "completed" (the API
+            # contract depends on it) — but overall/pipeline_status say nothing
+            # was found, and the queries are recorded so the UI can show what
+            # was actually tried instead of a blank page.
+            #
+            # Return the shaped (but empty) landscape, never `{}`: callers type
+            # `research_landscape` as a full Landscape with array fields, so an
+            # empty object crashes anyone reading `landscape.key_papers.length`.
+            meta["failure_reason"] = "no_relevant_papers"
+            meta["searched_queries"] = list(searched)
+            return {
+                "research_landscape": landscape,
+                "run_metadata": meta,
+                "errors": errors,
+            }
+        return {"research_landscape": landscape, "run_metadata": meta, "errors": errors}
     except Exception as exc:  # noqa: BLE001
         return {"errors": [*_errors(state), f"landscape: {exc}"]}
 
