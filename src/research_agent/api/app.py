@@ -303,6 +303,11 @@ def create_app() -> FastAPI:
                 job["status"] = "failed"
                 job["stage"] = "failed"
                 job["error"] = str(exc)
+            # The graph's record_run node never ran, so the run left no trace:
+            # the job dict is in-memory and dies with this process. Recording the
+            # failure here is the only evidence the run happened at all, and a run
+            # that cannot be looked up is indistinguishable from one never started.
+            store.record_failed_run(research_id, topic, str(exc), run_mode=run_mode)
 
     @app.post("/research", response_model=JobCreated, status_code=202)
     async def submit_research(req: TopicRequest) -> JobCreated:

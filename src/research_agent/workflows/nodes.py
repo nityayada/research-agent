@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
+from datetime import UTC, datetime
 
 from research_agent.config.settings import settings
 from research_agent.discovery.arxiv_client import search_many
@@ -1074,6 +1076,91 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
 
 
 def ensure_run_id(state: ResearchWorkflowState) -> dict:
-    if state.get("run_id"):
+    update: dict = {}
+    if not state.get("run_id"):
+        update["run_id"] = str(uuid.uuid4())
+    # Stamped here even when the caller already supplied a run_id (the API
+    # always does), because this is the one node guaranteed to run exactly once
+    # at the top of every run — which is what makes it the only reliable place
+    # to start the clock. record_run needs an elapsed time, and a run that
+    # reported 0.0s would be indistinguishable from one measured in a hurry.
+    meta = dict(state.get("run_metadata") or {})
+    if "started_epoch" not in meta:
+        meta["started_epoch"] = time.time()
+        update["run_metadata"] = meta
+    return update
+
+
+def record_run_node(state: ResearchWorkflowState) -> dict:
+    """Persist the run summary that ``runs`` exists to hold.
+
+    Runs last, so the counts it reports are final. Never raises and never
+    returns state: this is bookkeeping, and a run that produced a full research
+    landscape must not be reported as a failure because the summary could not be
+    written.
+
+    Counting comes from ``run_metadata`` where a stage already measured it and
+    from the state lists otherwise, rather than being recomputed — a count this
+    node derives differently from the stage that produced it would be a second
+    source of truth for the same number.
+    """
+    run_id = state.get("run_id")
+    if not run_id:
+        # Nothing to key the row on. A run without an id cannot be looked up,
+        # so storing one under a generated key would create an orphan.
         return {}
-    return {"run_id": str(uuid.uuid4())}
+
+    meta = dict(state.get("run_metadata") or {})
+    errors = _errors(state)
+    started_epoch = meta.get("started_epoch")
+
+    # Ordered by how empty the result is, not by how many errors there are: a
+    # run that found nothing relevant is a different outcome from a run that
+    # found papers and could not synthesize them.
+    if meta.get("no_relevant_papers"):
+        status = "no_relevant_papers"
+    elif errors:
+        status = "degraded"
+    else:
+        status = "complete"
+
+    finished = datetime.now(UTC)
+    try:
+        store.record_run(
+            run_id=run_id,
+            topic=state.get("topic") or "",
+            run_mode=state.get("run_mode"),
+            status=status,
+            expanded_queries=state.get("expanded_queries") or [],
+            searched_queries=meta.get("searched_queries") or [],
+            raw_candidate_count=int(meta.get("raw_count") or 0),
+            # discover records the post-dedup count as candidate_count; the state
+            # list is the same set, so this is a cross-check, not a second count.
+            candidate_count=int(
+                meta.get("candidate_count") or len(state.get("candidate_papers") or [])
+            ),
+            deduplicated_count=int(meta.get("candidate_count") or 0),
+            ranked_count=len(state.get("ranked_papers") or []),
+            selected_count=int(
+                meta.get("selected_count") or len(state.get("selected_papers") or [])
+            ),
+            corpus_size=meta.get("corpus_size"),
+            corpus_tier=meta.get("corpus_tier"),
+            failed_papers=meta.get("failed_papers") or [],
+            llm_calls=store.count_llm_calls(run_id),
+            failure_reason=meta.get("failure_reason"),
+            errors=errors,
+            started_at=(
+                datetime.fromtimestamp(started_epoch, UTC) if started_epoch else None
+            ),
+            finished_at=finished,
+            processing_time_seconds=(
+                max(0.0, finished.timestamp() - started_epoch) if started_epoch else 0.0
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        # The guarantee is enforced here, not just promised in the docstring: a
+        # store fault at the end of a successful run must not turn that run into
+        # a failure and lose the landscape the user came for.
+        _log.warning("run summary not recorded for %s: %s", run_id, exc)
+    return {}

@@ -63,6 +63,25 @@ def _no_outbound_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_database(tmp_path_factory, monkeypatch):
+    """Point every test at its own throwaway SQLite file.
+
+    Not belt-and-braces: this store is shared process-wide state and the default
+    DATABASE_URL is the developer's real data/app.db, so any test that reaches it
+    without patching writes there. Adding the run-summary writer did exactly
+    that — nine rows of "RAG / boom" from an API test landed in the real
+    database, which is both pollution and a corrupted record of runs that never
+    happened. Tests that need tables create them against this file.
+
+    A test must not be able to damage real state just by forgetting a patch.
+    """
+    from research_agent.config.settings import settings
+
+    db_path = tmp_path_factory.mktemp("store") / "test.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{db_path}")
+
+
+@pytest.fixture(autouse=True)
 def _no_token_pacing(monkeypatch):
     """Stop the per-provider token bucket from sleeping during unit tests.
 

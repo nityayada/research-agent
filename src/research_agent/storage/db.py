@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from hashlib import sha256
 
@@ -36,6 +37,29 @@ _log = logging.getLogger(__name__)
 
 Base = declarative_base()
 
+# The run currently in flight, so an LLM call logged deep inside the router can
+# be attributed to it without threading a run id through every call site.
+#
+# A contextvar rather than a plain global because the pipeline is concurrent:
+# several papers extract in parallel via asyncio.to_thread, and only a copied
+# context guarantees a call is labelled with the run that actually caused it.
+# It lives here, not in workflows/, because this module must stay importable
+# from the router without pulling the workflow graph in behind it.
+_CURRENT_RUN_ID: ContextVar[str | None] = ContextVar("research_agent_run_id", default=None)
+
+
+def set_current_run_id(run_id: str | None):
+    """Bind LLM-call logging to a run. Returns the token for reset_current_run_id."""
+    return _CURRENT_RUN_ID.set(run_id)
+
+
+def reset_current_run_id(token) -> None:
+    _CURRENT_RUN_ID.reset(token)
+
+
+def current_run_id() -> str | None:
+    return _CURRENT_RUN_ID.get()
+
 # Version of the analysis schema/prompt that produced a stored insight. A
 # retry reuses a stored analysis only when both match the current code, so
 # bumping either forces re-analysis from the stored text (no re-download).
@@ -48,18 +72,47 @@ ANALYSIS_PROMPT_VERSION = "3"
 
 
 class RunModel(Base):
+    """One research run, from topic to finished landscape.
+
+    Written once per run at the end of the workflow (``record_run_node``), so a
+    missing row is itself a signal: the run died before it could report. The
+    per-stage detail lives in the other tables — this is the run-level summary
+    that makes a failed run diagnosable after the process exits, since the API's
+    ``jobs`` dict is in-memory only.
+    """
+
     __tablename__ = "runs"
     run_id = Column(String, primary_key=True)
     topic = Column(String, nullable=False)
+    # "paper" = the query named one paper exactly, "field" = a multi-paper
+    # landscape. Persisted because the two produce incomparable result sets and
+    # a mixed history is impossible to read.
+    run_mode = Column(String, nullable=True)
+    # "complete" | "degraded" | "no_relevant_papers" | "failed". Without this a
+    # stored run cannot be told apart from one that is still running.
+    status = Column(String, nullable=True)
     expanded_queries = Column(Text, default="[]")
+    # What was actually sent to arXiv, which is what makes "found nothing"
+    # debuggable: the topic may be fine and the expansion wrong.
+    searched_queries = Column(Text, default="[]")
+    # Pre-dedup candidate count, kept beside the post-dedup one so the
+    # dedup's effectiveness is measurable instead of invisible.
+    raw_candidate_count = Column(Integer, default=0)
     candidate_count = Column(Integer, default=0)
     deduplicated_count = Column(Integer, default=0)
     ranked_count = Column(Integer, default=0)
     selected_count = Column(Integer, default=0)
+    corpus_size = Column(Integer, nullable=True)
+    corpus_tier = Column(String, nullable=True)
     processing_time_seconds = Column(Float, default=0.0)
     failed_papers = Column(Text, default="[]")
     llm_calls = Column(Integer, default=0)
+    # Why a run produced nothing, e.g. "no_relevant_papers". Distinct from
+    # `errors`: this is the single reason the *result* is empty.
+    failure_reason = Column(String, nullable=True)
     errors = Column(Text, default="[]")
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -213,6 +266,10 @@ class PaperInsightModel(Base):
 class LLMCallLogModel(Base):
     __tablename__ = "llm_call_log"
     id = Column(Integer, primary_key=True, autoincrement=True)
+    # The run that triggered this call. Nullable because a call can be made
+    # outside any run (the /health probe, the exact-title probe), and indexed
+    # because "what did this run spend" is the question the runs table answers.
+    run_id = Column(String, nullable=True, index=True)
     paper_id = Column(String, nullable=True, index=True)
     stage = Column(String, nullable=False)
     provider = Column(String, nullable=True)
@@ -278,6 +335,34 @@ def init_db() -> None:
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
     _migrate_additive_columns(engine)
+    _ensure_indexes(engine)
+
+
+# Indexes that matter for reads the pipeline actually makes. create_all builds
+# these on a fresh database (they are declared with index=True), but a database
+# that predates a column keeps whatever it had: ALTER TABLE ADD COLUMN cannot
+# attach an index, so a migrated llm_call_log would keep run_id unindexed and
+# turn every "what did this run spend" count into a full table scan.
+_INDEXES: tuple[tuple[str, str], ...] = (
+    ("ix_llm_call_log_run_id", "llm_call_log(run_id)"),
+)
+
+
+def _ensure_indexes(engine) -> None:
+    """Create any declared index a migrated table is missing. Best-effort."""
+    try:
+        from sqlalchemy import inspect
+
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        with engine.begin() as conn:
+            for name, target in _INDEXES:
+                table = target.split("(")[0]
+                if table not in tables:
+                    continue
+                conn.exec_driver_sql(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("index migration skipped: %s", exc)
 
 
 def _migrate_additive_columns(engine) -> None:
@@ -293,6 +378,18 @@ def _migrate_additive_columns(engine) -> None:
         "llm_call_log": {
             "input_chars": "INTEGER",
             "output_chars": "INTEGER",
+            "run_id": "TEXT",
+        },
+        "runs": {
+            "run_mode": "TEXT",
+            "status": "TEXT",
+            "searched_queries": "TEXT",
+            "raw_candidate_count": "INTEGER",
+            "corpus_size": "INTEGER",
+            "corpus_tier": "TEXT",
+            "failure_reason": "TEXT",
+            "started_at": "DATETIME",
+            "finished_at": "DATETIME",
         },
         "papers": {
             "selection_reason_json": "TEXT",
@@ -782,11 +879,13 @@ def log_llm_call(
     latency_ms: int | None = None,
     input_chars: int | None = None,
     output_chars: int | None = None,
+    run_id: str | None = None,
 ) -> None:
     """Append one LLM-call observability row (paper, stage, model, outcome)."""
     session.add(
         LLMCallLogModel(
             paper_id=paper_id,
+            run_id=run_id if run_id is not None else current_run_id(),
             stage=stage,
             provider=provider,
             model=model,
@@ -818,6 +917,7 @@ def record_llm_call(
     latency_ms: int | None = None,
     input_chars: int | None = None,
     output_chars: int | None = None,
+    run_id: str | None = None,
 ) -> None:
     """Log an LLM call from anywhere without a caller-owned session.
 
@@ -839,6 +939,7 @@ def record_llm_call(
                 latency_ms=latency_ms,
                 input_chars=input_chars,
                 output_chars=output_chars,
+                run_id=run_id,
             )
     except Exception as exc:  # noqa: BLE001
         _log.debug("fell back to no-op: llm_call_log write failed: %s", exc)
@@ -873,6 +974,145 @@ def list_llm_calls(limit: int = 100) -> list[dict]:
             ]
     except Exception as exc:  # noqa: BLE001
         _log.warning("list_llm_calls failed: %s", exc)
+        return []
+
+
+def _dump_json_list(value) -> str:
+    """Serialize a list for a Text column, degrading to '[]'.
+
+    A single unserializable entry must not cost the whole run record: the run
+    summary is observability, and losing it is worse than losing one item.
+    """
+    try:
+        return json.dumps(list(value or []), default=str)
+    except (TypeError, ValueError):
+        return "[]"
+
+
+def count_llm_calls(run_id: str) -> int:
+    """How many LLM calls this run made. 0 rather than an error on failure."""
+    try:
+        with session_scope() as session:
+            return (
+                session.query(LLMCallLogModel).filter_by(run_id=run_id).count()
+            )
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("llm call count unavailable for %s: %s", run_id, exc)
+        return 0
+
+
+def save_run(session, **fields) -> None:
+    """Upsert a run summary row.
+
+    Upsert rather than insert because a run can legitimately be recorded twice:
+    the workflow node writes the completed run, and a caller that caught a
+    hard failure afterwards updates the same row to say so rather than leaving
+    a "complete" summary for a run that actually died.
+    """
+    payload = {k: v for k, v in fields.items() if v is not None or k == "failure_reason"}
+    row = session.query(RunModel).filter_by(run_id=payload["run_id"]).one_or_none()
+    if row is None:
+        row = RunModel(run_id=payload["run_id"], topic=payload.get("topic") or "")
+        session.add(row)
+    for key, value in payload.items():
+        if key == "run_id":
+            continue
+        # The list-valued columns are TEXT, so they are serialized here rather
+        # than at each call site: handing SQLAlchemy a list binds it as a
+        # parameter and SQLite rejects the type outright.
+        if isinstance(value, (list, tuple, set)):
+            value = _dump_json_list(value)
+        setattr(row, key, value)
+    session.flush()
+
+
+def record_run(**fields) -> bool:
+    """Persist a run summary without a caller-owned session (best-effort).
+
+    Mirrors record_llm_call: observability must never be the thing that fails a
+    run. Returns whether the row was written.
+    """
+    if not fields.get("run_id"):
+        return False
+    try:
+        with _LLM_LOG_LOCK, session_scope() as session:
+            save_run(session, **fields)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("run record skipped for %s: %s", fields.get("run_id"), exc)
+        return False
+
+
+def record_failed_run(run_id: str, topic: str, error: str, run_mode: str | None = None) -> bool:
+    """Record a run that raised before it could report its own result.
+
+    Without this a crashed run leaves no trace at all: the workflow node that
+    writes the summary never reached, and the API's job dict dies with the
+    process.
+    """
+    return record_run(
+        run_id=run_id,
+        topic=topic,
+        run_mode=run_mode,
+        status="failed",
+        failure_reason=(error or "")[:500] or None,
+        errors=_dump_json_list([error]),
+        finished_at=datetime.now(UTC),
+    )
+
+
+def load_run(run_id: str) -> dict | None:
+    """One run summary as a dict, or None when it was never recorded."""
+    try:
+        with session_scope() as session:
+            row = session.query(RunModel).filter_by(run_id=run_id).one_or_none()
+            if row is None:
+                return None
+            return _run_to_dict(row)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("load_run failed for %s: %s", run_id, exc)
+        return None
+
+
+def _run_to_dict(row) -> dict:
+    return {
+        "run_id": row.run_id,
+        "topic": row.topic,
+        "run_mode": row.run_mode,
+        "status": row.status,
+        "expanded_queries": _load_json_list(row.expanded_queries),
+        "searched_queries": _load_json_list(row.searched_queries),
+        "raw_candidate_count": row.raw_candidate_count or 0,
+        "candidate_count": row.candidate_count or 0,
+        "deduplicated_count": row.deduplicated_count or 0,
+        "ranked_count": row.ranked_count or 0,
+        "selected_count": row.selected_count or 0,
+        "corpus_size": row.corpus_size,
+        "corpus_tier": row.corpus_tier,
+        "processing_time_seconds": row.processing_time_seconds or 0.0,
+        "failed_papers": _load_json_list(row.failed_papers),
+        "llm_calls": row.llm_calls or 0,
+        "failure_reason": row.failure_reason,
+        "errors": _load_json_list(row.errors),
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def list_runs(limit: int = 50) -> list[dict]:
+    """Most-recent run summaries (newest first) for observability."""
+    try:
+        with session_scope() as session:
+            rows = (
+                session.query(RunModel)
+                .order_by(RunModel.created_at.desc(), RunModel.run_id.desc())
+                .limit(max(1, min(limit, 500)))
+                .all()
+            )
+            return [_run_to_dict(row) for row in rows]
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("list_runs failed: %s", exc)
         return []
 
 
