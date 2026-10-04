@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import Notice from "@/components/Notice";
 import { ApiUnreachableError, submitTopic, type RequestedMode } from "@/lib/api";
 
 const EXAMPLE_TOPICS = ["RAG", "Transformer", "LoRA", "Diffusion Models"];
@@ -17,49 +18,23 @@ const MODES: { value: RequestedMode; label: string; hint: string }[] = [
   { value: "field", label: "Field", hint: "Build a multi-paper landscape." },
 ];
 
-const FEATURES = [
+/**
+ * What a run actually produces, in the order it produces it. Rendered as a
+ * hairline-separated list rather than four icon cards: this is a table of
+ * contents for the output, not a feature grid, and it reads as one column of
+ * the same document as the rest of the page.
+ */
+const OUTPUTS: { title: string; desc: string }[] = [
   {
     title: "Key papers",
-    desc: "A curated set of the most important papers, ranked by relevance and citations.",
-    icon: (
-      <path d="M4 19V4.5A1.5 1.5 0 0 1 5.5 3h11A1.5 1.5 0 0 1 18 4.5V19M4 19c0 1.1.9 2 2 2h13M9 8l3 3 6-6" strokeLinecap="round" strokeLinejoin="round" />
-    ),
+    desc: "A ranked set of the most relevant work, with why each was selected.",
   },
   {
-    title: "Themes & relationships",
-    desc: "See how the field is organized: research themes, citation links, and paper roles.",
-    icon: (
-      <>
-        <circle cx="6" cy="6" r="2.4" />
-        <circle cx="18" cy="6" r="2.4" />
-        <circle cx="12" cy="17" r="2.4" />
-        <path d="M6 8.4v3.2a3.8 3.8 0 0 0 3.4 3.7M18 8.4v3.2a3.8 3.8 0 0 1-3.4 3.7" strokeLinecap="round" />
-      </>
-    ),
+    title: "Themes and relationships",
+    desc: "How the field is organized, and where the citation links run.",
   },
-  {
-    title: "Timeline & evolution",
-    desc: "How ideas evolved, milestone by milestone, from foundations to current work.",
-    icon: (
-      <>
-        <path d="M3.5 12h17" />
-        <circle cx="7" cy="12" r="2.6" />
-        <circle cx="13.5" cy="12" r="2.6" />
-        <circle cx="18.5" cy="12" r="2.6" />
-        <path d="M7 12v-7M13.5 12v4.5M18.5 12v-3.5" strokeLinecap="round" />
-      </>
-    ),
-  },
-  {
-    title: "Reading path",
-    desc: "A recommended order to read the papers, with what to learn from each.",
-    icon: (
-      <>
-        <path d="M4 5.5h16M4 12h16M4 18.5h16" strokeLinecap="round" />
-        <path d="M7.5 3.5v4M7.5 10v4M7.5 16.5v4" strokeDasharray="2 2.4" />
-      </>
-    ),
-  },
+  { title: "Timeline", desc: "Milestones from the foundations through recent work." },
+  { title: "Reading path", desc: "A suggested order, with what to learn from each paper." },
 ];
 
 /**
@@ -109,138 +84,138 @@ export default function Home() {
   }
 
   return (
-    <div className="relative overflow-hidden">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute -top-32 left-1/2 h-105 w-105 -translate-x-1/2 rounded-full bg-app-accent/15 blur-3xl"
-      />
+    <div className="mx-auto w-full max-w-app-shell px-5 pb-20 pt-12 sm:px-8 sm:pt-20">
+      <div className="grid gap-12 lg:grid-cols-[minmax(0,34rem)_18rem] lg:gap-16">
+        <div>
+          <h1 className="font-serif text-display leading-[1.12] text-app-heading">
+            Read a field, or one paper, properly.
+          </h1>
+          <p className="mt-4 max-w-app-reading text-body leading-relaxed text-app-muted">
+            Give it a topic and it searches arXiv, reads what it finds, and lays out the key
+            papers, the themes they share, how the work developed, and an order worth reading
+            them in. Every claim is anchored to a specific paper.
+          </p>
 
-      <main className="relative mx-auto max-w-3xl px-4 pb-20 pt-16 sm:px-6 sm:pt-24">
-        <p className="mx-auto mb-4 w-fit rounded-full border border-app-border bg-app-surface px-3 py-1 text-xs font-medium tracking-wide text-app-muted">
-          AI research synthesis
-        </p>
+          <form onSubmit={onSubmit} className="mt-10 flex flex-col gap-3 sm:flex-row">
+            <input
+              type="text"
+              value={topic}
+              onChange={(e) => setTopic(e.target.value)}
+              placeholder="A topic, or the title of a paper"
+              maxLength={500}
+              aria-label="Research topic"
+              className="focus-ring h-12 flex-1 rounded-md border border-app-border bg-app-surface px-4 text-app-ink transition-colors placeholder:text-app-faint hover:border-app-border-strong"
+            />
+            <button
+              type="submit"
+              disabled={!topic.trim() || submitting}
+              className="focus-ring h-12 shrink-0 rounded-md bg-app-accent px-6 font-medium text-app-surface transition-colors hover:bg-app-accent-strong disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {submitting
+                ? "Starting…"
+                : mode === "paper"
+                  ? "Analyze paper"
+                  : "Build landscape"}
+            </button>
+          </form>
 
-        <h1 className="text-center text-4xl font-bold tracking-tight text-app-heading sm:text-5xl">
-          Turn a topic into a{" "}
-          <span className="text-app-accent">research landscape</span>
-        </h1>
-        <p className="mx-auto mt-4 max-w-xl text-center text-lg text-app-muted">
-          Enter a research topic and get key papers, themes, a timeline,
-          relationships, and a reading path — all in one place.
-        </p>
+          <fieldset className="mt-6">
+            <legend className="sr-only">Research mode</legend>
+            <div className="flex flex-wrap gap-x-5 gap-y-2">
+              {MODES.map((m) => (
+                <label
+                  key={m.value}
+                  className="group flex cursor-pointer items-center gap-2 text-small"
+                >
+                  <input
+                    type="radio"
+                    name="mode"
+                    value={m.value}
+                    checked={mode === m.value}
+                    onChange={() => setMode(m.value)}
+                    className="sr-only"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="flex h-3.5 w-3.5 items-center justify-center rounded-full border border-app-border-strong transition-colors group-has-[:checked]:border-app-accent group-has-[:focus-visible]:outline group-has-[:focus-visible]:outline-2 group-has-[:focus-visible]:outline-offset-2 group-has-[:focus-visible]:outline-app-accent"
+                  >
+                    <span className="h-1.5 w-1.5 scale-0 rounded-full bg-app-accent transition-transform group-has-[:checked]:scale-100" />
+                  </span>
+                  <span className="text-app-muted transition-colors group-hover:text-app-heading group-has-[:checked]:text-app-heading">
+                    {m.label}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <p className="mt-2 text-micro text-app-faint">
+              {MODES.find((m) => m.value === mode)?.hint}
+            </p>
+          </fieldset>
 
-        <form onSubmit={onSubmit} className="mx-auto mt-10 flex max-w-xl flex-col gap-3 sm:flex-row">
-          <input
-            type="text"
-            value={topic}
-            onChange={(e) => setTopic(e.target.value)}
-            placeholder="e.g. Transformer, or a paper title"
-            maxLength={500}
-            aria-label="Research topic"
-            className="h-13 flex-1 rounded-xl border border-app-border bg-app-surface px-4 text-app-ink shadow-sm outline-none transition-colors placeholder:text-app-muted focus:border-app-accent focus:ring-2 focus:ring-app-accent/25"
-          />
-          <button
-            type="submit"
-            disabled={!topic.trim() || submitting}
-            className="h-13 rounded-xl bg-app-accent px-6 font-medium text-white shadow-sm transition-colors hover:bg-app-accent-strong disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {submitting ? "Starting…" : mode === "paper" ? "Analyze Paper" : "Generate Landscape"}
-          </button>
-        </form>
-
-        <fieldset className="mx-auto mt-4 max-w-xl">
-          <legend className="sr-only">Research mode</legend>
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {MODES.map((m) => (
+          <div className="mt-6 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-small">
+            <span className="text-app-faint">Try</span>
+            {EXAMPLE_TOPICS.map((t) => (
               <button
-                key={m.value}
+                key={t}
                 type="button"
-                aria-pressed={mode === m.value}
-                title={m.hint}
-                onClick={() => setMode(m.value)}
-                className={`rounded-full border px-3 py-1 text-sm transition-colors ${
-                  mode === m.value
-                    ? "border-app-accent bg-app-accent text-white"
-                    : "border-app-border bg-app-surface text-app-ink hover:border-app-accent hover:text-app-accent"
-                }`}
+                onClick={() => setTopic(t)}
+                className="focus-ring rounded-xs text-app-muted underline decoration-app-border underline-offset-4 transition-colors hover:text-app-heading hover:decoration-app-border-strong"
               >
-                {m.label}
+                {t}
+              </button>
+            ))}
+            <span aria-hidden="true" className="text-app-border-strong">
+              ·
+            </span>
+            {EXAMPLE_PAPERS.map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => {
+                  setTopic(t);
+                  setMode("auto");
+                }}
+                className="focus-ring max-w-full truncate rounded-xs text-left text-app-muted underline decoration-app-border underline-offset-4 transition-colors hover:text-app-heading hover:decoration-app-border-strong"
+              >
+                {t}
               </button>
             ))}
           </div>
-          <p className="mt-2 text-center text-xs text-app-muted">
-            {MODES.find((m) => m.value === mode)?.hint}
-          </p>
-        </fieldset>
 
-        <div className="mx-auto mt-4 flex max-w-xl flex-wrap items-center justify-center gap-2">
-          <span className="text-sm text-app-muted">Try:</span>
-          {EXAMPLE_TOPICS.map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setTopic(t)}
-              className="rounded-full border border-app-border bg-app-surface px-3 py-1 text-sm text-app-ink transition-colors hover:border-app-accent hover:text-app-accent"
-            >
-              {t}
-            </button>
-          ))}
-          {EXAMPLE_PAPERS.map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => {
-                setTopic(t);
-                setMode("auto");
-              }}
-              className="rounded-full border border-app-border bg-app-surface px-3 py-1 text-sm text-app-ink transition-colors hover:border-app-accent hover:text-app-accent"
-            >
-              {t}
-            </button>
-          ))}
-        </div>
-
-        {error ? (
-          <p
-            role="alert"
-            className="mx-auto mt-6 max-w-xl rounded-lg border border-app-danger/40 bg-app-danger-soft p-3 text-sm text-app-danger"
-          >
-            {error}
-          </p>
-        ) : warning ? (
-          <p
-            role="note"
-            className="mx-auto mt-6 max-w-xl rounded-lg border border-app-warn/40 bg-app-warn-soft p-3 text-sm text-app-ink"
-          >
-            {warning}
-          </p>
-        ) : (
-          submitting && (
-            <p className="mx-auto mt-6 max-w-xl text-center text-sm text-app-muted">
-              Discovery takes a few minutes — the progress page updates live.
-            </p>
-          )
-        )}
-
-        <div className="mx-auto mt-16 grid max-w-3xl gap-4 sm:grid-cols-2">
-          {FEATURES.map((f) => (
-            <div
-              key={f.title}
-              className="rounded-xl border border-app-border bg-app-card p-5 transition-colors hover:border-app-accent/50"
-            >
-              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-app-accent-soft text-app-accent">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5" aria-hidden>
-                  {f.icon}
-                </svg>
-              </div>
-              <h2 className="font-semibold text-app-heading">{f.title}</h2>
-              <p className="mt-1 text-sm text-app-muted">{f.desc}</p>
+          {error ? (
+            <div className="mt-8 max-w-app-reading">
+              <Notice tone="danger" title="Could not start that run">
+                {error}
+              </Notice>
             </div>
-          ))}
+          ) : warning ? (
+            <div className="mt-8 max-w-app-reading">
+              <Notice>{warning}</Notice>
+            </div>
+          ) : (
+            submitting && (
+              <p className="mt-8 text-small text-app-muted">
+                <span className="shimmer-text">Starting discovery</span> — this takes a few
+                minutes. The progress page updates as each stage finishes.
+              </p>
+            )
+          )}
         </div>
-      </main>
 
-      <footer className="relative border-t border-app-border py-6 text-center text-xs text-app-muted">
+        <aside className="lg:pt-3">
+          <h2 className="text-small font-medium text-app-heading">What a run produces</h2>
+          <dl className="mt-4 space-y-5">
+            {OUTPUTS.map((o) => (
+              <div key={o.title} className="border-t border-app-border pt-3">
+                <dt className="text-small text-app-ink">{o.title}</dt>
+                <dd className="mt-1 text-small leading-relaxed text-app-muted">{o.desc}</dd>
+              </div>
+            ))}
+          </dl>
+        </aside>
+      </div>
+
+      <footer className="mt-20 border-t border-app-border pt-6 text-micro text-app-faint">
         Thank you to arXiv for use of its open access interoperability.
       </footer>
     </div>
