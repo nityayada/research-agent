@@ -149,7 +149,7 @@ export default function PaperSidebar({ researchId }: { researchId: string }) {
 
   return (
     <>
-      <div className="sticky top-14 z-30 flex items-center justify-between gap-3 border-b border-app-border bg-app-bg/95 px-5 py-2.5 backdrop-blur lg:hidden">
+      <div className="sticky top-14 z-30 flex items-center justify-between gap-3 border-b border-app-border bg-app-bg px-5 py-2.5 lg:hidden">
         <p className="min-w-0 truncate font-serif text-small text-app-heading">
           {status?.topic ?? "Researching…"}
         </p>
