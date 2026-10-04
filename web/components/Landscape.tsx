@@ -1,4 +1,5 @@
 import Link from "next/link";
+import SourceChip from "@/components/SourceChip";
 import type { Landscape } from "@/lib/api";
 
 /**
@@ -26,11 +27,30 @@ function normalize(landscape: Landscape): Landscape {
   };
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+/**
+ * A chapter of the report, not a card.
+ *
+ * The previous version boxed every section and then boxed the items inside
+ * them, which produced three levels of nesting for what is really one continuous
+ * document. A hairline rule and a serif heading give the same grouping with
+ * one level of depth.
+ */
+function Section({
+  title,
+  meta,
+  children,
+}: {
+  title: string;
+  meta?: string;
+  children: React.ReactNode;
+}) {
   return (
-    <section className="rounded-xl border border-app-border bg-app-surface p-5">
-      <h2 className="mb-3 text-xl font-semibold text-app-heading">{title}</h2>
-      {children}
+    <section className="border-t border-app-border pt-8">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h2 className="font-serif text-title text-app-heading">{title}</h2>
+        {meta && <p className="tabular text-micro text-app-faint">{meta}</p>}
+      </div>
+      <div className="mt-5">{children}</div>
     </section>
   );
 }
@@ -45,172 +65,233 @@ export default function LandscapeView({
   landscape = normalize(landscape);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-12">
       <Section title="Overview">
         {landscape.topic_overview ? (
           <>
-            <p className="whitespace-pre-line text-app-ink">{landscape.topic_overview}</p>
-            <p className="mt-3 text-sm text-app-muted">{landscape.overview}</p>
+            <p className="whitespace-pre-line text-body leading-relaxed text-app-ink">
+              {landscape.topic_overview}
+            </p>
+            <p className="mt-4 text-small leading-relaxed text-app-muted">
+              {landscape.overview}
+            </p>
           </>
         ) : (
-          <p className="text-app-ink">{landscape.overview}</p>
+          <p className="text-body leading-relaxed text-app-ink">{landscape.overview}</p>
         )}
       </Section>
 
-      <Section title={`Key Papers (${landscape.key_papers.length})`}>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-app-border text-app-muted">
-                <th className="py-2 pr-4">Title</th>
-                <th className="py-2 pr-4">Year</th>
-                <th className="py-2 pr-4">Role</th>
-                <th className="py-2">Why it matters</th>
-              </tr>
-            </thead>
-            <tbody>
-              {landscape.key_papers.map((p) => (
-                <tr key={p.paper_id} className="border-b border-app-border">
-                  <td className="py-2 pr-4 font-medium">
+      <Section title="Key papers" meta={`${landscape.key_papers.length} papers`}>
+        {landscape.key_papers.length === 0 ? (
+          <p className="text-small text-app-muted">No papers were selected for this topic.</p>
+        ) : (
+          <ol className="space-y-5">
+            {landscape.key_papers.map((p, i) => (
+              <li key={p.paper_id} className="flex gap-4">
+                <span className="tabular shrink-0 pt-1 text-micro text-app-faint">{i + 1}</span>
+                <div className="min-w-0">
+                  <h3 className="font-serif text-heading leading-snug text-app-ink">
                     {researchId ? (
                       <Link
                         href={`/research/${researchId}/papers/${p.paper_id}`}
-                        className="text-app-accent underline decoration-app-accent/40 underline-offset-2 transition-colors hover:decoration-app-accent"
+                        className="focus-ring rounded-xs decoration-app-accent/35 underline-offset-[3px] transition-colors hover:decoration-app-accent"
                       >
                         {p.title}
                       </Link>
                     ) : (
                       p.title
                     )}
-                  </td>
-                  <td className="py-2 pr-4">{p.year ?? "—"}</td>
-                  <td className="py-2 pr-4">
+                  </h3>
+                  <p className="mt-1 flex flex-wrap items-baseline gap-x-2 text-micro text-app-faint">
+                    {p.year && <span className="tabular">{p.year}</span>}
                     {p.role && (
-                      <span className="rounded-full bg-app-surface-2 px-2 py-0.5 text-xs text-app-muted">
-                        {p.role}
-                      </span>
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{p.role}</span>
+                      </>
                     )}
-                  </td>
-                  <td className="py-2 text-app-muted">{p.why_it_matters}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                  </p>
+                  {p.why_it_matters && (
+                    <p className="mt-1.5 text-small leading-relaxed text-app-muted">
+                      {p.why_it_matters}
+                    </p>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
       </Section>
 
-      <Section title={`Research Themes (${landscape.themes.length})`}>
-        <div className="grid gap-3 sm:grid-cols-2">
-          {landscape.themes.map((t) => (
-            <div key={t.theme} className="rounded-lg border border-app-border bg-app-card p-3">
-              <h3 className="font-medium text-app-heading">{t.theme}</h3>
-              <p className="mt-1 text-sm text-app-muted">{t.description}</p>
-              <p className="mt-2 text-xs text-app-muted">
-                {t.papers.length} papers · {t.concepts.join(", ")}
-              </p>
-            </div>
-          ))}
-        </div>
+      <Section title="Themes" meta={`${landscape.themes.length} themes`}>
+        {landscape.themes.length === 0 ? (
+          <p className="text-small text-app-muted">No themes were identified.</p>
+        ) : (
+          <dl className="space-y-6">
+            {landscape.themes.map((t) => (
+              <div key={t.theme} className="border-l border-app-border pl-4">
+                <dt className="font-serif text-heading text-app-ink">{t.theme}</dt>
+                <dd>
+                  <p className="mt-1 text-small leading-relaxed text-app-muted">
+                    {t.description}
+                  </p>
+                  <p className="mt-2 text-micro text-app-faint">
+                    {t.papers.length} {t.papers.length === 1 ? "paper" : "papers"}
+                    {t.concepts.length > 0 && ` · ${t.concepts.join(", ")}`}
+                  </p>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </Section>
 
       <Section title="Evolution">
-        <p className="mb-3 font-mono text-sm text-app-muted">{landscape.evolution}</p>
-        <ol className="relative space-y-3 border-l border-app-border pl-4">
-          {landscape.timeline.map((e) => (
-            <li key={e.paper_id}>
-              <span className="text-sm font-medium text-app-ink">{e.year ?? "?"} — {e.title}</span>
-              <p className="text-sm text-app-muted">{e.milestone}</p>
-            </li>
-          ))}
-        </ol>
+        {landscape.evolution && (
+          <p className="mb-6 text-body leading-relaxed text-app-ink">{landscape.evolution}</p>
+        )}
+        {landscape.timeline.length === 0 ? (
+          <p className="text-small text-app-muted">No milestones were identified.</p>
+        ) : (
+          <ol className="relative space-y-5 border-l border-app-border pl-5">
+            {landscape.timeline.map((e) => (
+              <li key={e.paper_id} className="relative">
+                <span
+                  aria-hidden="true"
+                  className="absolute -left-[1.4375rem] top-1.5 h-1.5 w-1.5 rounded-full bg-app-border-strong"
+                />
+                <p className="tabular text-micro text-app-faint">{e.year ?? "?"}</p>
+                <h3 className="mt-0.5 font-serif text-body text-app-ink">{e.title}</h3>
+                <p className="mt-1 text-small leading-relaxed text-app-muted">{e.milestone}</p>
+              </li>
+            ))}
+          </ol>
+        )}
       </Section>
 
-      <Section title={`Paper Relationships (${landscape.relationships.length})`}>
-        <ul className="space-y-2 text-sm">
-          {landscape.relationships.map((r, i) => (
-            <li key={`${r.source}-${r.target}-${i}`}>
-              <code className="rounded bg-app-surface-2 px-1 text-app-ink">{r.source}</code>
-              <span className="mx-2 font-medium text-app-ink">—{r.relation}→</span>
-              <code className="rounded bg-app-surface-2 px-1 text-app-ink">{r.target}</code>
-              {/* Years make an "extends" edge readable as a lineage, and an
-                  edge pointing backwards in time is visible rather than
-                  implied. */}
-              {r.source_year != null && r.target_year != null && (
-                <span className="ml-2 text-xs text-app-muted">
-                  {r.source_year} → {r.target_year}
+      <Section title="Relationships" meta={`${landscape.relationships.length} links`}>
+        {landscape.relationships.length === 0 ? (
+          <p className="text-small text-app-muted">No relationships were mapped.</p>
+        ) : (
+          <ul className="space-y-3">
+            {landscape.relationships.map((r, i) => (
+              <li
+                key={`${r.source}-${r.target}-${i}`}
+                className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-small"
+              >
+                <span className="font-mono text-micro text-app-muted">{r.source}</span>
+                <span className="text-app-faint">
+                  <span className="text-app-muted">{r.relation}</span>
+                  <span aria-hidden="true"> → </span>
                 </span>
-              )}
-              {/* The basis is the whole point: a bare inference must not be
-                  displayed as documented history, so it is labelled rather
-                  than left to the confidence number to convey. */}
-              <span
-                className={`ml-2 rounded px-1.5 py-0.5 text-xs ${
-                  r.basis === "inferred"
-                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                    : "bg-app-surface-2 text-app-muted"
-                }`}
-                title={
-                  r.basis === "inferred"
-                    ? "No span in either paper supports this link. It is a guess about the shape of the field, not a documented connection."
-                    : r.basis === "stated"
-                      ? "One paper's text explicitly names the other as prior work."
-                      : "Supported by a span found verbatim in one of the two papers."
-                }
-              >
-                {r.basis === "inferred" ? "inferred, unverified" : r.basis}
-              </span>
-            </li>
-          ))}
-        </ul>
+                <span className="font-mono text-micro text-app-muted">{r.target}</span>
+                {/* Years make an "extends" edge readable as a lineage, and an
+                    edge pointing backwards in time is visible rather than
+                    implied. */}
+                {r.source_year != null && r.target_year != null && (
+                  <span className="tabular text-micro text-app-faint">
+                    {r.source_year} → {r.target_year}
+                  </span>
+                )}
+                {/* The basis is the whole point: a bare inference must not be
+                    displayed as documented history, so it is labelled in words
+                    rather than left to a colour to convey. */}
+                <span
+                  className={`text-micro ${
+                    r.basis === "inferred" ? "text-app-warn" : "text-app-faint"
+                  }`}
+                  title={
+                    r.basis === "inferred"
+                      ? "No span in either paper supports this link. It is a guess about the shape of the field, not a documented connection."
+                      : r.basis === "stated"
+                        ? "One paper's text explicitly names the other as prior work."
+                        : "Supported by a span found verbatim in one of the two papers."
+                  }
+                >
+                  {r.basis === "inferred" ? "inferred, unverified" : r.basis}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </Section>
 
-      <Section title={`Reading Path (${landscape.reading_path.length})`}>
-        <ol className="space-y-3">
-          {landscape.reading_path.map((s, i) => (
-            <li key={s.paper_id} className="rounded-lg border border-app-border bg-app-card p-3">
-              <p className="font-medium text-app-ink">
-                {i + 1}. {s.title}
-              </p>
-              <p className="mt-1 text-sm text-app-muted">{s.reason_to_read}</p>
-              <p className="mt-1 text-sm text-app-ink">
-                <span className="font-medium">Learn: </span>{s.what_to_learn}
-              </p>
-              {s.prerequisite.length > 0 && (
-                <p className="mt-1 text-xs text-app-muted">Prerequisites: {s.prerequisite.join(", ")}</p>
-              )}
-            </li>
-          ))}
-        </ol>
+      <Section title="Reading path" meta={`${landscape.reading_path.length} papers`}>
+        {landscape.reading_path.length === 0 ? (
+          <p className="text-small text-app-muted">No reading order could be built.</p>
+        ) : (
+          <ol className="space-y-6">
+            {landscape.reading_path.map((s, i) => (
+              <li key={s.paper_id} className="flex gap-4 border-t border-app-border pt-5 first:border-0 first:pt-0">
+                <span className="tabular shrink-0 pt-0.5 text-body text-app-faint">{i + 1}</span>
+                <div className="min-w-0">
+                  <h3 className="font-serif text-heading leading-snug text-app-ink">{s.title}</h3>
+                  {s.reason_to_read && (
+                    <p className="mt-1.5 text-small leading-relaxed text-app-muted">
+                      {s.reason_to_read}
+                    </p>
+                  )}
+                  {s.what_to_learn && (
+                    <p className="mt-2 text-small leading-relaxed text-app-ink">
+                      <span className="text-app-faint">What to learn </span>
+                      {s.what_to_learn}
+                    </p>
+                  )}
+                  {s.prerequisite.length > 0 && (
+                    <p className="mt-1.5 text-micro text-app-faint">
+                      Prerequisites: {s.prerequisite.join(", ")}
+                    </p>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
       </Section>
 
-      <Section title="Current Directions">
-        <ul className="space-y-2">
-          {landscape.current_directions.map((c) => (
-            <li key={c.paper_id} className="text-sm">
-              <span className="font-medium text-app-ink">{c.title}</span>
-              <span className="text-app-muted"> — {c.key_idea}</span>
-            </li>
-          ))}
-        </ul>
+      <Section title="Current directions" meta={`${landscape.current_directions.length} papers`}>
+        {landscape.current_directions.length === 0 ? (
+          <p className="text-small text-app-muted">No current directions were identified.</p>
+        ) : (
+          <ul className="space-y-3">
+            {landscape.current_directions.map((c) => (
+              <li key={c.paper_id} className="text-small leading-relaxed">
+                <span className="font-serif text-body text-app-ink">{c.title}</span>
+                <span className="text-app-muted"> — {c.key_idea}</span>
+              </li>
+            ))}
+          </ul>
+        )}
       </Section>
 
-      <Section title={`Sources (${landscape.sources.length})`}>
-        <ul className="space-y-1 text-sm">
-          {landscape.sources.map((s) => (
-            <li key={s.paper_id}>
-              <a
-                href={`https://arxiv.org/abs/${s.paper_id}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-app-accent underline decoration-app-accent/40 underline-offset-2 transition-colors hover:decoration-app-accent"
-              >
-                {s.title}
-              </a>
-              <span className="ml-2 text-app-muted">({s.year ?? "?"})</span>
-            </li>
-          ))}
-        </ul>
-        <p className="mt-4 text-xs text-app-muted">
+      <Section title="Sources" meta={`${landscape.sources.length} papers`}>
+        {landscape.sources.length === 0 ? (
+          <p className="text-small text-app-muted">No sources were recorded for this run.</p>
+        ) : (
+          <ol className="space-y-2">
+            {landscape.sources.map((s, i) => (
+              <li key={s.paper_id} className="flex gap-3 text-small">
+                {researchId ? (
+                  <SourceChip index={i + 1} paperId={s.paper_id} runId={researchId} />
+                ) : (
+                  <span className="tabular shrink-0 text-micro text-app-faint">[{i + 1}]</span>
+                )}
+                <span className="min-w-0">
+                  <a
+                    href={`https://arxiv.org/abs/${s.paper_id}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="focus-ring rounded-xs text-app-ink underline decoration-app-border underline-offset-[3px] transition-colors hover:text-app-accent hover:decoration-app-accent"
+                  >
+                    {s.title}
+                  </a>
+                  {s.year != null && <span className="tabular text-app-faint"> {s.year}</span>}
+                </span>
+              </li>
+            ))}
+          </ol>
+        )}
+        <p className="mt-6 text-micro text-app-faint">
           Thank you to arXiv for use of its open access interoperability.
         </p>
       </Section>

@@ -144,10 +144,10 @@ export default function ArchitectureDiagram({
   if (!parsed || parsed.nodes.length < 2) {
     return (
       <div>
-        <p className="mb-2 text-xs text-app-muted">
+        <p className="mb-2 text-micro text-app-faint">
           Couldn&apos;t sketch a diagram from the extracted text — shown as written.
         </p>
-        <p className="whitespace-pre-wrap rounded-lg border border-app-border bg-app-card p-4 text-sm leading-relaxed text-app-ink">
+        <p className="whitespace-pre-wrap border-l border-app-border pl-4 text-small leading-relaxed text-app-ink">
           {text || emptyText || "—"}
         </p>
       </div>
@@ -180,7 +180,7 @@ export default function ArchitectureDiagram({
 
   return (
     <div>
-      <p className="mb-3 text-xs text-app-muted">
+      <p className="mb-3 text-micro text-app-faint">
         {mode === "flow"
           ? "Auto-drawn from the extracted architecture text — arrows show data flow."
           : "Auto-drawn from the extracted architecture text — components of the design."}

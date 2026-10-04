@@ -44,12 +44,12 @@ const VERIFICATION_STYLES: Record<VerificationStatus, { ring: string; dot: strin
     label: "stated in text",
   },
   component_verified: {
-    ring: "border-app-success/60",
+    ring: "border-app-success",
     dot: "bg-app-success",
     label: "seen in figure",
   },
   inferred: {
-    ring: "border-app-warn/60 border-dashed",
+    ring: "border-app-warn border-dashed",
     dot: "bg-app-warn",
     label: "inferred",
   },
@@ -61,9 +61,9 @@ const VERIFICATION_STYLES: Record<VerificationStatus, { ring: string; dot: strin
 };
 
 const TYPOLOGY_TINT: Record<string, string> = {
-  encoder: "bg-app-accent-soft/60",
-  decoder: "bg-app-warn-soft/60",
-  attention: "bg-app-accent-soft/40",
+  encoder: "bg-app-accent-soft",
+  decoder: "bg-app-surface-2",
+  attention: "bg-app-accent-soft/60",
   feedforward: "bg-app-surface-2",
   embedding: "bg-app-surface-2",
 };
@@ -71,21 +71,21 @@ const TYPOLOGY_TINT: Record<string, string> = {
 function ArchNode({ data }: NodeProps<Node<NodeData>>) {
   const { node, width } = data;
   const style = VERIFICATION_STYLES[node.verification_status] ?? VERIFICATION_STYLES.unknown;
-  const tint = TYPOLOGY_TINT[node.typology] ?? "bg-app-card";
+  const tint = TYPOLOGY_TINT[node.typology] ?? "bg-app-surface";
   return (
     <div
       style={{ width }}
-      className={`rounded-lg border-2 ${style.ring} ${tint} px-3 py-2 shadow-sm`}
+      className={`rounded-sm border ${style.ring} ${tint} px-3 py-2`}
       title={node.quote ? `“${node.quote}”` : "No supporting quote"}
     >
       <Handle type="target" position={Position.Left} className="!h-1.5 !w-1.5 !border-0 !bg-app-muted" />
       <div className="flex items-start gap-1.5">
         <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${style.dot}`} aria-hidden />
         <div className="min-w-0">
-          <p className="truncate text-sm font-semibold leading-tight text-app-heading">
+          <p className="truncate text-small font-medium leading-tight text-app-heading">
             {node.name || node.id}
           </p>
-          <p className="mt-0.5 truncate text-[11px] text-app-muted">
+          <p className="mt-0.5 truncate text-micro text-app-muted">
             {node.repeat_count != null ? `×${node.repeat_count} · ` : ""}
             {sourceLabel(node.source_type)}
             {node.figure_id ? ` ${node.figure_id}` : ""}
@@ -137,7 +137,7 @@ function ArchEdge({
       {label && (
         <EdgeLabelRenderer>
           <div
-            className="pointer-events-none absolute rounded bg-app-surface px-1 text-[10px] text-app-muted"
+            className="pointer-events-none absolute rounded-xs bg-app-surface px-1 text-micro text-app-muted"
             style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
           >
             {label}
@@ -156,17 +156,15 @@ function FigurePanel({ figures, ids }: { figures: PaperFigure[]; ids: string[] }
   if (relevant.length === 0) return null;
   return (
     <div className="border-t border-app-border px-3 py-2">
-      <p className="text-[11px] font-semibold uppercase tracking-wide text-app-muted">
-        Read from figures
-      </p>
-      <ul className="mt-1 space-y-1">
+      <p className="text-micro text-app-faint">Read from figures</p>
+      <ul className="mt-1.5 space-y-1.5">
         {relevant.map((f) => (
-          <li key={f.figure_key} className="text-xs text-app-ink">
-            <span className="font-medium">
+          <li key={f.figure_key} className="text-micro leading-relaxed text-app-ink">
+            <span className="text-app-muted">
               {f.figure_number != null ? `Figure ${f.figure_number}` : f.figure_key}
             </span>{" "}
-            <span className="text-app-muted">p.{f.page}</span>
-            {f.caption && <span className="block text-app-muted">{f.caption}</span>}
+            <span className="tabular text-app-faint">p.{f.page}</span>
+            {f.caption && <span className="mt-0.5 block text-app-muted">{f.caption}</span>}
             {f.ocr_error && (
               <span className="block text-app-warn">Labels unavailable: {f.ocr_error}</span>
             )}
@@ -216,13 +214,13 @@ export default function ArchitectureGraphView({
   if (graph.nodes.length === 0) return null;
 
   return (
-    <div className="mt-4 overflow-hidden rounded-lg border border-app-border">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-app-border bg-app-surface-2 px-3 py-2 text-[11px] text-app-muted">
-        <span className="font-semibold text-app-ink">{graph.type}</span>
-        <span>
+    <div className="mt-6 overflow-hidden rounded-md border border-app-border">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-app-border bg-app-surface-2 px-3 py-2 text-micro text-app-muted">
+        <span className="text-app-ink">{graph.type}</span>
+        <span className="tabular">
           {summary.verifiedNodes}/{graph.nodes.length} components sourced
         </span>
-        <span>
+        <span className="tabular">
           {summary.verifiedEdges}/{graph.edges.length} connections stated
         </span>
         {graph.partial && (
@@ -255,44 +253,48 @@ export default function ArchitectureGraphView({
         </ReactFlow>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-app-border px-3 py-2 text-[11px] text-app-muted">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-app-border px-3 py-2 text-micro text-app-muted">
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-4 rounded-sm bg-app-accent/70" />
+          <span className="inline-block h-2 w-4 rounded-xs bg-app-accent" />
           stated in text
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-4 rounded-sm bg-app-success/60" />
+          <span className="inline-block h-2 w-4 rounded-xs bg-app-success" />
           seen in figure
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-4 rounded-sm border border-dashed border-app-muted" />
+          <span className="inline-block h-2 w-4 rounded-xs border border-dashed border-app-muted" />
           not stated in the paper
         </span>
       </div>
 
       {(selectedNode || graph.notes.length > 0 || summary.figureIds.length > 0) && (
-        <div className="border-t border-app-border px-3 py-2 text-xs">
+        <div className="border-t border-app-border px-3 py-3 text-micro leading-relaxed">
           {selectedNode ? (
             <div>
-              <p className="font-semibold text-app-heading">
+              <p className="text-small text-app-heading">
                 {selectedNode.name || selectedNode.id}
               </p>
               {selectedNode.role && (
-                <p className="mt-0.5 text-app-ink">{selectedNode.role}</p>
+                <p className="mt-0.5 text-micro text-app-muted">{selectedNode.role}</p>
               )}
               {selectedNode.quote ? (
-                <p className="mt-1 italic text-app-muted">“{selectedNode.quote}”</p>
+                <p className="mt-1.5 font-serif text-small italic leading-relaxed text-app-muted">
+                  “{selectedNode.quote}”
+                </p>
               ) : (
-                <p className="mt-1 text-app-warn">No supporting quote in the paper.</p>
+                <p className="mt-1.5 text-micro text-app-warn">
+                  No supporting quote in the paper.
+                </p>
               )}
-              <p className="mt-1 text-app-muted">
+              <p className="mt-1 text-micro text-app-faint">
                 {VERIFICATION_STYLES[selectedNode.verification_status]?.label}
                 {selectedNode.page != null ? ` · p.${selectedNode.page}` : ""}
                 {selectedNode.figure_id ? ` · ${selectedNode.figure_id}` : ""}
               </p>
             </div>
           ) : (
-            <ul className="space-y-0.5 text-app-muted">
+            <ul className="space-y-1 text-micro leading-relaxed text-app-muted">
               {graph.notes.map((n, i) => (
                 <li key={i}>{n}</li>
               ))}

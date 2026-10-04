@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import ArchitectureDiagram from "@/components/ArchitectureDiagram";
 import ArchitectureGraphView from "@/components/ArchitectureGraphView";
+import Notice from "@/components/Notice";
 import {
   getFigures,
   getInsights,
@@ -15,39 +16,38 @@ import {
   type PaperRecord,
 } from "@/lib/api";
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+function Section({
+  title,
+  meta,
+  children,
+}: {
+  title: string;
+  meta?: string;
+  children: React.ReactNode;
+}) {
   return (
-    <section className="rounded-xl border border-app-border bg-app-surface p-5">
-      <h2 className="mb-3 text-xl font-semibold text-app-heading">{title}</h2>
-      {children}
+    <section className="border-t border-app-border pt-8">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h2 className="font-serif text-title text-app-heading">{title}</h2>
+        {meta && <p className="tabular text-micro text-app-faint">{meta}</p>}
+      </div>
+      <div className="mt-4">{children}</div>
     </section>
   );
 }
 
 function ListBlock({ items, empty }: { items: string[]; empty?: string }) {
-  if (!items || items.length === 0) return <p className="text-sm text-app-muted">{empty ?? "—"}</p>;
+  if (!items || items.length === 0)
+    return <p className="text-small italic text-app-faint">{empty ?? "—"}</p>;
   return (
-    <ul className="space-y-1 text-sm text-app-ink">
+    <ul className="space-y-1.5 text-small leading-relaxed text-app-ink">
       {items.map((item, i) => (
-        <li key={i} className="flex gap-2">
-          <span className="text-app-muted">•</span>
-          <span>{item}</span>
+        <li key={i} className="flex gap-2.5">
+          <span aria-hidden="true" className="mt-[0.45em] h-1 w-1 shrink-0 rounded-full bg-app-border-strong" />
+          <span className="min-w-0">{item}</span>
         </li>
       ))}
     </ul>
-  );
-}
-
-function Badge({ children, tone = "soft" }: { children: React.ReactNode; tone?: "soft" | "accent" | "plain" }) {
-  const tones = {
-    soft: "bg-app-surface-2 text-app-ink",
-    accent: "bg-app-accent-soft text-app-accent",
-    plain: "bg-app-surface-2 text-app-muted",
-  };
-  return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs ${tones[tone]}`}>
-      {children}
-    </span>
   );
 }
 
@@ -78,30 +78,40 @@ const TYPOLOGY_LABELS: Record<string, string> = {
 
 function ComponentsBlock({ components }: { components: PaperInsight["architecture_components"] }) {
   if (!components || components.length === 0) {
-    return <p className="text-sm text-app-muted">No structured components extracted.</p>;
+    return (
+      <p className="mt-6 text-small italic text-app-faint">
+        No structured components were extracted.
+      </p>
+    );
   }
   return (
-    <ul className="mt-4 space-y-3">
+    <dl className="mt-8 space-y-6 border-t border-app-border pt-6">
       {components.map((c, i) => (
-        <li key={i} className="rounded-lg border border-app-border bg-app-card p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold text-app-heading">{c.name}</span>
-            <Badge tone="accent">{TYPOLOGY_LABELS[c.typology] ?? c.typology}</Badge>
-            {c.role && <span className="text-xs text-app-muted">{c.role}</span>}
-          </div>
-          {c.description && <p className="mt-1 text-sm text-app-ink">{c.description}</p>}
-          {(c.quote || c.section || c.page != null) && (
-            <p className="mt-1.5 text-xs text-app-muted">
-              {c.quote && <span className="italic text-app-ink">&ldquo;{c.quote}&rdquo;</span>}
-              {c.quote && (c.section || c.page != null) ? "  ·  " : ""}
-              {c.section}
-              {c.section && c.page != null ? " · " : ""}
-              {c.page != null ? `p.${c.page}` : ""}
-            </p>
-          )}
-        </li>
+        <div key={i} className="border-l border-app-border pl-4">
+          <dt className="flex flex-wrap items-baseline gap-x-2.5">
+            <span className="font-serif text-body text-app-ink">{c.name}</span>
+            <span className="text-micro text-app-accent">
+              {TYPOLOGY_LABELS[c.typology] ?? c.typology}
+            </span>
+            {c.role && <span className="text-micro text-app-faint">{c.role}</span>}
+          </dt>
+          <dd>
+            {c.description && (
+              <p className="mt-1 text-small leading-relaxed text-app-muted">{c.description}</p>
+            )}
+            {(c.quote || c.section || c.page != null) && (
+              <p className="mt-1.5 text-micro text-app-faint">
+                {c.quote && <span className="italic text-app-muted">&ldquo;{c.quote}&rdquo;</span>}
+                {c.quote && (c.section || c.page != null) ? "  ·  " : ""}
+                {c.section}
+                {c.section && c.page != null ? " · " : ""}
+                {c.page != null ? `p.${c.page}` : ""}
+              </p>
+            )}
+          </dd>
+        </div>
       ))}
-    </ul>
+    </dl>
   );
 }
 
@@ -117,6 +127,24 @@ const REASON_LABELS: Record<string, string> = {
 
 const EMPTY_FULL_TEXT = "Not available from current analysis.";
 const EMPTY_ABSTRACT_ONLY = "Abstract-only — full-text analysis unavailable.";
+
+/**
+ * A machine score. Kept out of the prose flow and out of a pill — these are
+ * retrieval internals, so they sit in a muted hairline block where they can be
+ * read without competing with the paper's own claims.
+ */
+function ScoreGrid({ rows }: { rows: { label: string; value: number }[] }) {
+  return (
+    <dl className="mt-4 grid gap-x-8 gap-y-1.5 border-t border-app-border pt-4 sm:grid-cols-2">
+      {rows.map((r) => (
+        <div key={r.label} className="flex items-baseline justify-between gap-4">
+          <dt className="text-micro text-app-faint">{r.label}</dt>
+          <dd className="tabular text-micro text-app-muted">{r.value.toFixed(3)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 export default function PaperDetailPage() {
   const params = useParams<{ id: string; paperId: string }>();
@@ -173,14 +201,14 @@ export default function PaperDetailPage() {
 
   if (error) {
     return (
-      <div className="space-y-4">
-        <p
-          role="alert"
-          className="rounded-lg border border-app-danger/40 bg-app-danger-soft p-4 text-app-danger"
-        >
+      <div className="max-w-app-reading space-y-6">
+        <Notice tone="danger" title="This paper could not be opened">
           {error}
-        </p>
-        <Link href={`/research/${id}`} className="inline-block text-app-accent underline underline-offset-2">
+        </Notice>
+        <Link
+          href={`/research/${id}`}
+          className="focus-ring inline-block rounded-xs text-small text-app-accent underline decoration-app-accent/35 underline-offset-[3px] hover:decoration-app-accent"
+        >
           ← Back to landscape
         </Link>
       </div>
@@ -189,9 +217,14 @@ export default function PaperDetailPage() {
 
   if (!insight) {
     return (
-      <div className="space-y-4">
-        <h1 className="text-2xl font-bold text-app-heading">Loading paper…</h1>
-        <p className="text-sm text-app-muted">Polling job {id}…</p>
+      <div className="max-w-app-reading space-y-4">
+        <div aria-hidden="true" className="space-y-3">
+          <span className="skeleton block h-8 w-4/5" />
+          <span className="skeleton block h-4 w-2/5" />
+        </div>
+        <p role="status" aria-live="polite" className="text-small text-app-muted">
+          <span className="shimmer-text">Loading paper</span>
+        </p>
       </div>
     );
   }
@@ -199,8 +232,7 @@ export default function PaperDetailPage() {
   const scores = [
     { label: "Combined", value: insight.combined_score },
     { label: "LLM relevance", value: insight.llm_relevance },
-  ];
-  const hasScores = scores.some((s) => typeof s.value === "number");
+  ].filter((s): s is { label: string; value: number } => typeof s.value === "number");
   const authors = paper?.authors ?? [];
   const citations = paper?.citation_count ?? null;
   const categories = paper?.categories ?? [];
@@ -215,150 +247,136 @@ export default function PaperDetailPage() {
   const isPartial = !isMetadataOnly && coreFields.some((f) => !f);
   const coreFieldBlank = isMetadataOnly ? EMPTY_ABSTRACT_ONLY : EMPTY_FULL_TEXT;
   const signals = insight.selection_signals;
-  const signalValues = [
+  const signalRows = [
     { label: "Semantic relevance", value: signals?.semantic_relevance },
     { label: "Keyword relevance", value: signals?.keyword_relevance },
     { label: "Citation relevance", value: signals?.citation_relevance },
     { label: "Recency", value: signals?.recency },
-  ];
+  ].filter((s): s is { label: string; value: number } => typeof s.value === "number");
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold leading-snug text-app-heading">{insight.title}</h1>
+    <div className="max-w-app-reading space-y-12">
+      <header>
+        <p className="text-micro text-app-faint">
+          {topic && (
+            <>
+              <Link
+                href={`/research/${id}`}
+                className="focus-ring rounded-xs transition-colors hover:text-app-accent"
+              >
+                {topic}
+              </Link>
+              <span aria-hidden="true"> · </span>
+            </>
+          )}
+          Paper
+        </p>
+        <h1 className="mt-2 font-serif text-display leading-[1.15] text-app-heading">
+          {insight.title}
+        </h1>
         {(authors.length > 0 || insight.year) && (
-          <p className="mt-2 text-sm text-app-muted">
-            {authors.length > 0 && <>{authors.join(", ")} · </>}
+          <p className="mt-3 text-small leading-relaxed text-app-muted">
+            {authors.length > 0 && <>{authors.join(", ")}</>}
+            {authors.length > 0 && insight.year && <span aria-hidden="true"> · </span>}
             {insight.year}
           </p>
         )}
-        <p className="mt-2 flex flex-wrap items-center gap-1.5">
-          <span className="text-sm text-app-muted">{topic ?? "Research"}</span>
-          {insight.paper_role && <Badge>{insight.paper_role}</Badge>}
-          {paper?.is_canonical && <Badge tone="accent">canonical</Badge>}
+        <div className="mt-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-micro text-app-faint">
+          {insight.paper_role && <span>{ROLE_LABELS[insight.paper_role] ?? insight.paper_role}</span>}
+          {paper?.is_canonical && <span className="text-app-accent">Canonical</span>}
           {typeof citations === "number" && (
-            <Badge tone="plain">{citations.toLocaleString()} citations</Badge>
+            <span className="tabular">{citations.toLocaleString()} citations</span>
           )}
-          {categories.length > 0 && (
-            <span className="text-xs text-app-muted">{categories.slice(0, 3).join(" · ")}</span>
-          )}
+          {categories.length > 0 && <span>{categories.slice(0, 3).join(" · ")}</span>}
           {insight.paper_id && (
             <a
               href={`https://arxiv.org/abs/${insight.paper_id}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-sm text-app-accent underline decoration-app-accent/40 underline-offset-2 transition-colors hover:decoration-app-accent"
+              className="focus-ring rounded-xs font-mono transition-colors hover:text-app-accent"
             >
-              arXiv:{insight.paper_id} ↗
+              arXiv:{insight.paper_id}
             </a>
           )}
-        </p>
+        </div>
         {insight.provider && insight.model && (
-          <p className="mt-2 text-xs text-app-muted">
-            Analysis by <span className="font-medium text-app-ink">{insight.provider}/{insight.model}</span>
+          <p className="mt-3 text-micro text-app-faint">
+            Analysis by <span className="text-app-muted">{insight.provider}/{insight.model}</span>
             {insight.source_scope === "abstract_only" && " · abstract-only"}
           </p>
         )}
-      </div>
+      </header>
 
       {isMetadataOnly && (
-        <p
-          role="note"
-          className="rounded-lg border border-app-warn/40 bg-app-warn-soft p-4 text-sm leading-relaxed text-app-ink"
-        >
-          <span className="mr-1 font-semibold text-app-warn">
-            {llmError
+        <Notice
+          tone="accent"
+          title={
+            llmError
               ? "LLM quota exhausted — full-text analysis is incomplete."
-              : "Abstract-only — full-text analysis unavailable."}
-          </span>
-          This page is derived from the paper&apos;s abstract. Content marked below is
-          inferred from the paper&apos;s stated objective, not full-text analysis.
-          {llmError ? ` (${llmError})` : " Full-text analysis didn&apos;t run to completion."}
-          {paper?.is_canonical && (
-            <> It is a milestone paper that was guaranteed a slot.</>
-          )}
-        </p>
+              : "Abstract-only — full-text analysis unavailable."
+          }
+        >
+          This page is derived from the paper&apos;s abstract. Content below is inferred from the
+          paper&apos;s stated objective, not full-text analysis.
+          {llmError ? ` (${llmError})` : " Full-text analysis didn't run to completion."}
+          {paper?.is_canonical && <> It is a milestone paper that was guaranteed a slot.</>}
+        </Notice>
       )}
 
       {isPartial && (
-        <p
-          role="note"
-          className="rounded-lg border border-app-accent/40 bg-app-accent-soft p-4 text-sm leading-relaxed text-app-ink"
-        >
-          <span className="mr-1 font-semibold text-app-accent">Partial insight.</span>
+        <Notice tone="accent" title="Partial insight">
           Some sections of this paper&apos;s extraction were incomplete.
-          {paper?.is_canonical && (
-            <> It is a milestone paper that was guaranteed a slot.</>
-          )}
-        </p>
+          {paper?.is_canonical && <> It is a milestone paper that was guaranteed a slot.</>}
+        </Notice>
       )}
 
-      {(insight.paper_role || insight.why_selected || insight.selection_reason || signals || hasScores || insight.llm_reason) && (
+      {(insight.paper_role || insight.why_selected || insight.selection_reason || signals || scores.length > 0 || insight.llm_reason) && (
         <Section title="Why this paper was selected">
           {insight.why_selected && (
-            <p className="mb-3 text-sm leading-relaxed text-app-ink">{insight.why_selected}</p>
+            <p className="text-body leading-relaxed text-app-ink">{insight.why_selected}</p>
           )}
-          {(insight.selection_reason?.primary || insight.selection_reason?.research_role) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {insight.selection_reason.primary && (
-                <Badge tone="accent">
-                  {REASON_LABELS[insight.selection_reason.primary] ?? insight.selection_reason.primary}
-                </Badge>
-              )}
-              {insight.selection_reason.research_role && (
-                <Badge>{ROLE_LABELS[insight.selection_reason.research_role] ?? insight.selection_reason.research_role}</Badge>
-              )}
-            </div>
-          )}
-          {signals && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-              {signalValues
-                .filter((s): s is { label: string; value: number } => typeof s.value === "number")
-                .map((s) => (
-                  <Badge key={s.label} tone="plain">
-                    {s.label}: {s.value.toFixed(3)}
-                  </Badge>
-                ))}
-              {signals.diversity && <Badge tone="plain">Diversity pick</Badge>}
-            </div>
-          )}
-          {hasScores && (
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-              {scores
-                .filter((s): s is { label: string; value: number } => typeof s.value === "number")
-                .map((s) => (
-                  <Badge key={`${s.label}-${s.value}`} tone="plain">
-                    {s.label}: {s.value.toFixed(3)}
-                  </Badge>
-                ))}
-            </div>
+          {insight.selection_reason?.primary && (
+            <p className="mt-3 text-small text-app-accent">
+              {REASON_LABELS[insight.selection_reason.primary] ??
+                insight.selection_reason.primary}
+            </p>
           )}
           {insight.selection_reason?.topic_relevance && (
-            <p className="mt-3 text-sm text-app-muted">{insight.selection_reason.topic_relevance}</p>
+            <p className="mt-3 text-small leading-relaxed text-app-muted">
+              {insight.selection_reason.topic_relevance}
+            </p>
           )}
           {insight.llm_reason && (
-            <p className="mt-3 text-xs text-app-muted">
-              <span className="font-semibold">Reranker assessment: </span>
+            <p className="mt-4 border-l border-app-border pl-4 text-small leading-relaxed text-app-muted">
+              <span className="text-app-faint">Reranker assessment </span>
               {insight.llm_reason}
             </p>
+          )}
+          {(signalRows.length > 0 || scores.length > 0) && (
+            <ScoreGrid rows={[...signalRows, ...scores]} />
+          )}
+          {signals?.diversity && (
+            <p className="mt-3 text-micro text-app-faint">Selected for role diversity.</p>
           )}
         </Section>
       )}
 
-      <Section title="About the problem">
-        <p className="text-sm text-app-ink">{insight.problem || coreFieldBlank}</p>
+      <Section title="The problem">
+        <p className="text-body leading-relaxed text-app-ink">{insight.problem || coreFieldBlank}</p>
       </Section>
 
       <Section title="Research question">
-        <p className="text-sm text-app-ink">{insight.research_question || coreFieldBlank}</p>
+        <p className="text-body leading-relaxed text-app-ink">
+          {insight.research_question || coreFieldBlank}
+        </p>
       </Section>
 
       <Section title="Key idea">
-        <p className="text-sm text-app-ink">{insight.key_idea || coreFieldBlank}</p>
+        <p className="text-body leading-relaxed text-app-ink">{insight.key_idea || coreFieldBlank}</p>
       </Section>
 
-      <Section title="Approach / Method">
-        <p className="text-sm text-app-ink">{insight.method || coreFieldBlank}</p>
+      <Section title="Approach">
+        <p className="text-body leading-relaxed text-app-ink">{insight.method || coreFieldBlank}</p>
       </Section>
 
       <Section title="Architecture">
@@ -366,13 +384,15 @@ export default function PaperDetailPage() {
           <>
             <ArchitectureGraphView graph={insight.architecture_graph} figures={figures} />
             {insight.architecture && (
-              <p className="mt-4 text-sm leading-relaxed text-app-ink">{insight.architecture}</p>
+              <p className="mt-6 text-body leading-relaxed text-app-ink">
+                {insight.architecture}
+              </p>
             )}
           </>
         ) : (
           <>
             <ArchitectureDiagram text={insight.architecture} emptyText={coreFieldBlank} />
-            <p className="mt-3 text-xs text-app-muted">
+            <p className="mt-3 text-micro text-app-faint">
               No verified component graph for this paper — the architecture above is the
               model&apos;s prose description.
             </p>
@@ -381,19 +401,28 @@ export default function PaperDetailPage() {
         <ComponentsBlock components={insight.architecture_components} />
       </Section>
 
-      <Section title={`Evaluation (${insight.datasets.length + insight.baselines.length + insight.metrics.length} items)`}>
-        <div className="grid gap-4 sm:grid-cols-3">
+      <Section
+        title="Evaluation"
+        meta={`${insight.datasets.length + insight.baselines.length + insight.metrics.length} items`}
+      >
+        <div className="grid gap-6 sm:grid-cols-3">
           <div>
-            <h3 className="mb-1 text-sm font-semibold text-app-heading">Datasets</h3>
-            <ListBlock items={insight.datasets} />
+            <h3 className="text-small font-medium text-app-heading">Datasets</h3>
+            <div className="mt-2">
+              <ListBlock items={insight.datasets} />
+            </div>
           </div>
           <div>
-            <h3 className="mb-1 text-sm font-semibold text-app-heading">Baselines</h3>
-            <ListBlock items={insight.baselines} />
+            <h3 className="text-small font-medium text-app-heading">Baselines</h3>
+            <div className="mt-2">
+              <ListBlock items={insight.baselines} />
+            </div>
           </div>
           <div>
-            <h3 className="mb-1 text-sm font-semibold text-app-heading">Metrics</h3>
-            <ListBlock items={insight.metrics} />
+            <h3 className="text-small font-medium text-app-heading">Metrics</h3>
+            <div className="mt-2">
+              <ListBlock items={insight.metrics} />
+            </div>
           </div>
         </div>
       </Section>
@@ -402,15 +431,22 @@ export default function PaperDetailPage() {
         <ListBlock items={insight.results} />
       </Section>
 
-      <Section title={`Limitations & assumptions (${insight.limitations.length + insight.assumptions.length})`}>
-        <div className="grid gap-4 sm:grid-cols-2">
+      <Section
+        title="Limitations and assumptions"
+        meta={`${insight.limitations.length + insight.assumptions.length} items`}
+      >
+        <div className="grid gap-6 sm:grid-cols-2">
           <div>
-            <h3 className="mb-1 text-sm font-semibold text-app-heading">Limitations</h3>
-            <ListBlock items={insight.limitations} />
+            <h3 className="text-small font-medium text-app-heading">Limitations</h3>
+            <div className="mt-2">
+              <ListBlock items={insight.limitations} />
+            </div>
           </div>
           <div>
-            <h3 className="mb-1 text-sm font-semibold text-app-heading">Assumptions</h3>
-            <ListBlock items={insight.assumptions} />
+            <h3 className="text-small font-medium text-app-heading">Assumptions</h3>
+            <div className="mt-2">
+              <ListBlock items={insight.assumptions} />
+            </div>
           </div>
         </div>
       </Section>
@@ -419,7 +455,7 @@ export default function PaperDetailPage() {
           is what the paper says, not what the field is expected to do next, and
           the two must never be presented as the same kind of claim. */}
       {insight.future_work?.length > 0 && (
-        <Section title={`Future work stated by the authors (${insight.future_work.length})`}>
+        <Section title="Future work stated by the authors" meta={`${insight.future_work.length} items`}>
           <ListBlock items={insight.future_work} />
         </Section>
       )}
@@ -436,19 +472,23 @@ export default function PaperDetailPage() {
         </Section>
       )}
 
-      <Section title={`Evidence (${insight.evidence.length})`}>
+      <Section title="Evidence" meta={`${insight.evidence.length} citations`}>
         {insight.evidence.length === 0 ? (
-          <p className="text-sm text-app-muted">No evidence citations extracted.</p>
+          <p className="text-small italic text-app-faint">No evidence citations were extracted.</p>
         ) : (
-          <ul className="space-y-2 text-sm">
+          <ol className="space-y-5">
             {insight.evidence.map((e, i) => (
-              <li key={i} className="rounded-lg border border-app-border bg-app-card p-3">
-                <p className="text-app-ink">{e.claim || "—"}</p>
+              <li key={i} className="border-l border-app-border pl-4">
+                {e.claim && (
+                  <p className="text-small leading-relaxed text-app-ink">{e.claim}</p>
+                )}
                 {e.quote && (
-                  <p className="mt-1 text-xs italic text-app-muted">&ldquo;{e.quote}&rdquo;</p>
+                  <p className="mt-1.5 font-serif text-small italic leading-relaxed text-app-muted">
+                    &ldquo;{e.quote}&rdquo;
+                  </p>
                 )}
                 {(e.section || e.page != null) && (
-                  <p className="mt-1 text-xs text-app-muted">
+                  <p className="mt-1 text-micro text-app-faint">
                     {e.section}
                     {e.section && e.page != null ? " · " : ""}
                     {e.page != null ? `p.${e.page}` : ""}
@@ -456,7 +496,7 @@ export default function PaperDetailPage() {
                 )}
               </li>
             ))}
-          </ul>
+          </ol>
         )}
       </Section>
     </div>
