@@ -1,6 +1,31 @@
 import Link from "next/link";
 import type { Landscape } from "@/lib/api";
 
+/**
+ * Coerce an incoming landscape into the full shape before rendering.
+ *
+ * The API is typed to always return a complete Landscape, but a run that found
+ * no papers (or an older/cached payload) can return an empty object. Reading
+ * `landscape.key_papers.length` on that crashed the whole page, so defensively
+ * back every collection with `[]` instead of trusting the type at runtime.
+ */
+function normalize(landscape: Landscape): Landscape {
+  const list = <T,>(value: T[] | undefined): T[] => (Array.isArray(value) ? value : []);
+  return {
+    topic: landscape?.topic ?? "",
+    overview: landscape?.overview ?? "",
+    topic_overview: landscape?.topic_overview,
+    key_papers: list(landscape?.key_papers),
+    themes: list(landscape?.themes),
+    evolution: landscape?.evolution ?? "",
+    timeline: list(landscape?.timeline),
+    relationships: list(landscape?.relationships),
+    reading_path: list(landscape?.reading_path),
+    current_directions: list(landscape?.current_directions),
+    sources: list(landscape?.sources),
+  };
+}
+
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="rounded-xl border border-app-border bg-app-surface p-5">
@@ -17,10 +42,19 @@ export default function LandscapeView({
   landscape: Landscape;
   researchId?: string;
 }) {
+  landscape = normalize(landscape);
+
   return (
     <div className="space-y-6">
       <Section title="Overview">
-        <p className="text-app-ink">{landscape.overview}</p>
+        {landscape.topic_overview ? (
+          <>
+            <p className="whitespace-pre-line text-app-ink">{landscape.topic_overview}</p>
+            <p className="mt-3 text-sm text-app-muted">{landscape.overview}</p>
+          </>
+        ) : (
+          <p className="text-app-ink">{landscape.overview}</p>
+        )}
       </Section>
 
       <Section title={`Key Papers (${landscape.key_papers.length})`}>
@@ -98,7 +132,33 @@ export default function LandscapeView({
               <code className="rounded bg-app-surface-2 px-1 text-app-ink">{r.source}</code>
               <span className="mx-2 font-medium text-app-ink">—{r.relation}→</span>
               <code className="rounded bg-app-surface-2 px-1 text-app-ink">{r.target}</code>
-              <span className="ml-2 text-xs text-app-muted">({Math.round(r.confidence * 100)}%)</span>
+              {/* Years make an "extends" edge readable as a lineage, and an
+                  edge pointing backwards in time is visible rather than
+                  implied. */}
+              {r.source_year != null && r.target_year != null && (
+                <span className="ml-2 text-xs text-app-muted">
+                  {r.source_year} → {r.target_year}
+                </span>
+              )}
+              {/* The basis is the whole point: a bare inference must not be
+                  displayed as documented history, so it is labelled rather
+                  than left to the confidence number to convey. */}
+              <span
+                className={`ml-2 rounded px-1.5 py-0.5 text-xs ${
+                  r.basis === "inferred"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : "bg-app-surface-2 text-app-muted"
+                }`}
+                title={
+                  r.basis === "inferred"
+                    ? "No span in either paper supports this link. It is a guess about the shape of the field, not a documented connection."
+                    : r.basis === "stated"
+                      ? "One paper's text explicitly names the other as prior work."
+                      : "Supported by a span found verbatim in one of the two papers."
+                }
+              >
+                {r.basis === "inferred" ? "inferred, unverified" : r.basis}
+              </span>
             </li>
           ))}
         </ul>

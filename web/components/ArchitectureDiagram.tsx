@@ -133,7 +133,13 @@ const PAD_Y = 12;
 const LINE_H = 18;
 const CAPTION_LINE_H = 15;
 
-export default function ArchitectureDiagram({ text }: { text: string }) {
+export default function ArchitectureDiagram({
+  text,
+  emptyText,
+}: {
+  text: string;
+  emptyText?: string;
+}) {
   const parsed = parseArchitecture(text);
   if (!parsed || parsed.nodes.length < 2) {
     return (
@@ -142,7 +148,7 @@ export default function ArchitectureDiagram({ text }: { text: string }) {
           Couldn&apos;t sketch a diagram from the extracted text — shown as written.
         </p>
         <p className="whitespace-pre-wrap rounded-lg border border-app-border bg-app-card p-4 text-sm leading-relaxed text-app-ink">
-          {text || "—"}
+          {text || emptyText || "—"}
         </p>
       </div>
     );

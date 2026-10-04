@@ -4,10 +4,13 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import ArchitectureDiagram from "@/components/ArchitectureDiagram";
+import ArchitectureGraphView from "@/components/ArchitectureGraphView";
 import {
+  getFigures,
   getInsights,
   getPapers,
   getStatus,
+  type PaperFigure,
   type PaperInsight,
   type PaperRecord,
 } from "@/lib/api";
@@ -48,6 +51,73 @@ function Badge({ children, tone = "soft" }: { children: React.ReactNode; tone?: 
   );
 }
 
+const ROLE_LABELS: Record<string, string> = {
+  foundational: "Foundational",
+  core_method: "Methodological",
+  major_improvement: "Recent development",
+  survey: "Survey / overview",
+  evaluation: "Benchmark / evaluation",
+  application: "Application",
+  recent_direction: "Recent development",
+};
+
+const TYPOLOGY_LABELS: Record<string, string> = {
+  encoder: "Encoder",
+  decoder: "Decoder",
+  attention: "Attention",
+  feedforward: "Feed-forward",
+  embedding: "Embedding",
+  normalization: "Normalization",
+  pooling: "Pooling",
+  positional_encoding: "Positional encoding",
+  convolution: "Convolution",
+  recurrent: "Recurrent",
+  mixture_of_experts: "Mixture of experts",
+  other: "Other",
+};
+
+function ComponentsBlock({ components }: { components: PaperInsight["architecture_components"] }) {
+  if (!components || components.length === 0) {
+    return <p className="text-sm text-app-muted">No structured components extracted.</p>;
+  }
+  return (
+    <ul className="mt-4 space-y-3">
+      {components.map((c, i) => (
+        <li key={i} className="rounded-lg border border-app-border bg-app-card p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-app-heading">{c.name}</span>
+            <Badge tone="accent">{TYPOLOGY_LABELS[c.typology] ?? c.typology}</Badge>
+            {c.role && <span className="text-xs text-app-muted">{c.role}</span>}
+          </div>
+          {c.description && <p className="mt-1 text-sm text-app-ink">{c.description}</p>}
+          {(c.quote || c.section || c.page != null) && (
+            <p className="mt-1.5 text-xs text-app-muted">
+              {c.quote && <span className="italic text-app-ink">&ldquo;{c.quote}&rdquo;</span>}
+              {c.quote && (c.section || c.page != null) ? "  ·  " : ""}
+              {c.section}
+              {c.section && c.page != null ? " · " : ""}
+              {c.page != null ? `p.${c.page}` : ""}
+            </p>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const REASON_LABELS: Record<string, string> = {
+  canonical_milestone: "Canonical / milestone",
+  topic_relevance: "Topical relevance",
+  citation_relevance: "Citation impact",
+  recent_development: "Recent development",
+  research_role: "Research role",
+  diversity: "Role diversity",
+  top_relevance: "Top-ranked",
+};
+
+const EMPTY_FULL_TEXT = "Not available from current analysis.";
+const EMPTY_ABSTRACT_ONLY = "Abstract-only — full-text analysis unavailable.";
+
 export default function PaperDetailPage() {
   const params = useParams<{ id: string; paperId: string }>();
   const id = params.id;
@@ -55,6 +125,7 @@ export default function PaperDetailPage() {
   const [topic, setTopic] = useState<string | null>(null);
   const [insight, setInsight] = useState<PaperInsight | null>(null);
   const [paper, setPaper] = useState<PaperRecord | null>(null);
+  const [figures, setFigures] = useState<PaperFigure[]>([]);
   const [llmError, setLlmError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -84,6 +155,13 @@ export default function PaperDetailPage() {
         }
         setInsight(found);
         setPaper(papersRes?.papers.find((p) => p.paper_id === paperId) ?? null);
+        // Figure metadata is supplementary: a paper with no stored figures
+        // still renders, just without the figure-sourced labels panel.
+        getFigures(id, paperId)
+          .then((r) => {
+            if (!cancelled) setFigures(r.figures);
+          })
+          .catch(() => {});
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load paper");
       }
@@ -135,6 +213,14 @@ export default function PaperDetailPage() {
   ];
   const isMetadataOnly = insight.is_metadata_only === true;
   const isPartial = !isMetadataOnly && coreFields.some((f) => !f);
+  const coreFieldBlank = isMetadataOnly ? EMPTY_ABSTRACT_ONLY : EMPTY_FULL_TEXT;
+  const signals = insight.selection_signals;
+  const signalValues = [
+    { label: "Semantic relevance", value: signals?.semantic_relevance },
+    { label: "Keyword relevance", value: signals?.keyword_relevance },
+    { label: "Citation relevance", value: signals?.citation_relevance },
+    { label: "Recency", value: signals?.recency },
+  ];
 
   return (
     <div className="space-y-6">
@@ -167,6 +253,12 @@ export default function PaperDetailPage() {
             </a>
           )}
         </p>
+        {insight.provider && insight.model && (
+          <p className="mt-2 text-xs text-app-muted">
+            Analysis by <span className="font-medium text-app-ink">{insight.provider}/{insight.model}</span>
+            {insight.source_scope === "abstract_only" && " · abstract-only"}
+          </p>
+        )}
       </div>
 
       {isMetadataOnly && (
@@ -174,16 +266,14 @@ export default function PaperDetailPage() {
           role="note"
           className="rounded-lg border border-app-warn/40 bg-app-warn-soft p-4 text-sm leading-relaxed text-app-ink"
         >
-          <span className="mr-1 font-semibold text-app-warn">Metadata-only summary.</span>
-          Full-text analysis wasn&apos;t available for this paper
-          {llmError ? (
-            <>
-              {" "}({llmError})
-            </>
-          ) : (
-            " (LLM quota exhausted or a parse issue)"
-          )}
-          , so this page is derived from its abstract.
+          <span className="mr-1 font-semibold text-app-warn">
+            {llmError
+              ? "LLM quota exhausted — full-text analysis is incomplete."
+              : "Abstract-only — full-text analysis unavailable."}
+          </span>
+          This page is derived from the paper&apos;s abstract. Content marked below is
+          inferred from the paper&apos;s stated objective, not full-text analysis.
+          {llmError ? ` (${llmError})` : " Full-text analysis didn&apos;t run to completion."}
           {paper?.is_canonical && (
             <> It is a milestone paper that was guaranteed a slot.</>
           )}
@@ -203,43 +293,92 @@ export default function PaperDetailPage() {
         </p>
       )}
 
-      {(insight.paper_role || hasScores || insight.llm_reason) && (
+      {(insight.paper_role || insight.why_selected || insight.selection_reason || signals || hasScores || insight.llm_reason) && (
         <Section title="Why this paper was selected">
-          {hasScores && (
-            <div className="flex flex-wrap items-center gap-2 text-sm">
-              {scores
+          {insight.why_selected && (
+            <p className="mb-3 text-sm leading-relaxed text-app-ink">{insight.why_selected}</p>
+          )}
+          {(insight.selection_reason?.primary || insight.selection_reason?.research_role) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {insight.selection_reason.primary && (
+                <Badge tone="accent">
+                  {REASON_LABELS[insight.selection_reason.primary] ?? insight.selection_reason.primary}
+                </Badge>
+              )}
+              {insight.selection_reason.research_role && (
+                <Badge>{ROLE_LABELS[insight.selection_reason.research_role] ?? insight.selection_reason.research_role}</Badge>
+              )}
+            </div>
+          )}
+          {signals && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+              {signalValues
                 .filter((s): s is { label: string; value: number } => typeof s.value === "number")
                 .map((s) => (
                   <Badge key={s.label} tone="plain">
                     {s.label}: {s.value.toFixed(3)}
                   </Badge>
                 ))}
+              {signals.diversity && <Badge tone="plain">Diversity pick</Badge>}
             </div>
           )}
+          {hasScores && (
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+              {scores
+                .filter((s): s is { label: string; value: number } => typeof s.value === "number")
+                .map((s) => (
+                  <Badge key={`${s.label}-${s.value}`} tone="plain">
+                    {s.label}: {s.value.toFixed(3)}
+                  </Badge>
+                ))}
+            </div>
+          )}
+          {insight.selection_reason?.topic_relevance && (
+            <p className="mt-3 text-sm text-app-muted">{insight.selection_reason.topic_relevance}</p>
+          )}
           {insight.llm_reason && (
-            <p className="mt-3 text-sm text-app-muted">{insight.llm_reason}</p>
+            <p className="mt-3 text-xs text-app-muted">
+              <span className="font-semibold">Reranker assessment: </span>
+              {insight.llm_reason}
+            </p>
           )}
         </Section>
       )}
 
       <Section title="About the problem">
-        <p className="text-sm text-app-ink">{insight.problem || "—"}</p>
+        <p className="text-sm text-app-ink">{insight.problem || coreFieldBlank}</p>
       </Section>
 
       <Section title="Research question">
-        <p className="text-sm text-app-ink">{insight.research_question || "—"}</p>
+        <p className="text-sm text-app-ink">{insight.research_question || coreFieldBlank}</p>
       </Section>
 
       <Section title="Key idea">
-        <p className="text-sm text-app-ink">{insight.key_idea || "—"}</p>
+        <p className="text-sm text-app-ink">{insight.key_idea || coreFieldBlank}</p>
       </Section>
 
       <Section title="Approach / Method">
-        <p className="text-sm text-app-ink">{insight.method || "—"}</p>
+        <p className="text-sm text-app-ink">{insight.method || coreFieldBlank}</p>
       </Section>
 
       <Section title="Architecture">
-        <ArchitectureDiagram text={insight.architecture} />
+        {insight.architecture_graph && insight.architecture_graph.nodes.length > 0 ? (
+          <>
+            <ArchitectureGraphView graph={insight.architecture_graph} figures={figures} />
+            {insight.architecture && (
+              <p className="mt-4 text-sm leading-relaxed text-app-ink">{insight.architecture}</p>
+            )}
+          </>
+        ) : (
+          <>
+            <ArchitectureDiagram text={insight.architecture} emptyText={coreFieldBlank} />
+            <p className="mt-3 text-xs text-app-muted">
+              No verified component graph for this paper — the architecture above is the
+              model&apos;s prose description.
+            </p>
+          </>
+        )}
+        <ComponentsBlock components={insight.architecture_components} />
       </Section>
 
       <Section title={`Evaluation (${insight.datasets.length + insight.baselines.length + insight.metrics.length} items)`}>
@@ -276,6 +415,15 @@ export default function PaperDetailPage() {
         </div>
       </Section>
 
+      {/* Only when the authors actually stated it. The label is deliberate: this
+          is what the paper says, not what the field is expected to do next, and
+          the two must never be presented as the same kind of claim. */}
+      {insight.future_work?.length > 0 && (
+        <Section title={`Future work stated by the authors (${insight.future_work.length})`}>
+          <ListBlock items={insight.future_work} />
+        </Section>
+      )}
+
       {insight.research_area.length > 0 && (
         <Section title="Research areas">
           <ListBlock items={insight.research_area} />
@@ -296,6 +444,9 @@ export default function PaperDetailPage() {
             {insight.evidence.map((e, i) => (
               <li key={i} className="rounded-lg border border-app-border bg-app-card p-3">
                 <p className="text-app-ink">{e.claim || "—"}</p>
+                {e.quote && (
+                  <p className="mt-1 text-xs italic text-app-muted">&ldquo;{e.quote}&rdquo;</p>
+                )}
                 {(e.section || e.page != null) && (
                   <p className="mt-1 text-xs text-app-muted">
                     {e.section}
