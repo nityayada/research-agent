@@ -12,6 +12,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from research_agent.config.settings import settings
 from research_agent.discovery.exact_match import (
     ExactMatchProbe,
     probe_exact_paper_match,
@@ -82,6 +83,14 @@ class TopicRequest(BaseModel):
             "single-paper mode; field forces the multi-paper landscape"
         ),
     )
+    profile: Literal["quick", "standard"] | None = Field(
+        default=None,
+        description=(
+            "Corpus profile: quick = 5 final / 7 parse (the Phase-3 default, "
+            "and the one that fits a free-tier provider minute); standard = "
+            "8 / 12. Overrides the CORPUS_PROFILE env default for this run."
+        ),
+    )
 
 
 class JobCreated(BaseModel):
@@ -90,6 +99,7 @@ class JobCreated(BaseModel):
     cached: bool = False
     warning: str | None = None
     run_mode: str | None = None
+    profile: str | None = None
     exact_match: dict[str, Any] | None = None
 
 
@@ -157,6 +167,7 @@ class JobStatus(BaseModel):
     errors: list[str] = Field(default_factory=list)
     run_metadata: dict[str, Any] = Field(default_factory=dict)
     run_mode: str | None = None
+    profile: str | None = None
     exact_match: dict[str, Any] | None = None
     # Seconds this run has spent blocked on the provider's token budget.
     # Reported separately from run_metadata.llm_degraded on purpose: throttling
@@ -272,14 +283,22 @@ def create_app() -> FastAPI:
     app.state.llm_health = {"ok": None, "detail": "not checked yet"}
 
     def _run_job_thread(
-        research_id: str, topic: str, run_mode: str, exact_match: Any | None
+        research_id: str,
+        topic: str,
+        run_mode: str,
+        exact_match: Any | None,
+        profile: str,
     ) -> None:
         # Each worker thread runs the graph in its own fresh loop; the heavy
         # blocking work keeps the HTTP event loop responsive.
-        asyncio.run(_run_job(research_id, topic, run_mode, exact_match))
+        asyncio.run(_run_job(research_id, topic, run_mode, exact_match, profile))
 
     async def _run_job(
-        research_id: str, topic: str, run_mode: str, exact_match: Any | None
+        research_id: str,
+        topic: str,
+        run_mode: str,
+        exact_match: Any | None,
+        profile: str,
     ) -> None:
         job = jobs[research_id]
         job["status"] = "running"
@@ -293,7 +312,14 @@ def create_app() -> FastAPI:
             # Stream node-by-node (instead of one opaque await) so long
             # runs report live stage/progress instead of stalling at 0.5.
             graph = build_graph()
-            merged: dict = dict(initial_state(topic, run_id=research_id, run_mode=run_mode))
+            merged: dict = dict(
+                initial_state(
+                    topic,
+                    run_id=research_id,
+                    run_mode=run_mode,
+                    profile=profile,
+                )
+            )
             if exact_match is not None:
                 # Seed the single matched paper as the only candidate. The
                 # graph's discover/rank stages pass it through untouched, so no
@@ -388,7 +414,10 @@ def create_app() -> FastAPI:
                     "fuller landscape."
                 )
         run_mode = "paper" if exact_match is not None else "field"
-        key = f"{run_mode}:{_normalize_topic(req.topic)}"
+        profile = req.profile or settings.CORPUS_PROFILE
+        # The profile changes the corpus size, so a quick and a standard run of
+        # the same topic are different jobs (and different quotas burned).
+        key = f"{profile}:{run_mode}:{_normalize_topic(req.topic)}"
         with jobs_lock:
             existing_id = topic_index.get(key)
             if existing_id and existing_id in jobs:
@@ -402,6 +431,7 @@ def create_app() -> FastAPI:
                         cached=True,
                         warning=warning,
                         run_mode=existing.get("run_mode"),
+                        profile=existing.get("profile"),
                         exact_match=existing.get("exact_match"),
                     )
         # Pre-run degraded check: warn up front (without blocking — a degraded
@@ -439,19 +469,25 @@ def create_app() -> FastAPI:
                 # and folded into run_metadata.stage_ms by _run_job instead.
                 "probe_ms": probe_ms,
                 "run_mode": run_mode,
+                "profile": profile,
                 "exact_match": _exact_match_payload(exact_match)
                 if exact_match is not None
                 else None,
-                "run_metadata": {"llm_degraded": pre_warning is not None, "mode": run_mode},
+                "run_metadata": {
+                    "llm_degraded": pre_warning is not None,
+                    "mode": run_mode,
+                    "profile": profile,
+                },
                 "result": None,
             }
             topic_index[key] = research_id
-        executor.submit(_run_job_thread, research_id, req.topic, run_mode, exact_match)
+        executor.submit(_run_job_thread, research_id, req.topic, run_mode, exact_match, profile)
         return JobCreated(
             research_id=research_id,
             status="queued",
             warning=pre_warning,
             run_mode=run_mode,
+            profile=profile,
             exact_match=_exact_match_payload(exact_match) if exact_match is not None else None,
         )
 
@@ -474,6 +510,7 @@ def create_app() -> FastAPI:
             errors=list(job.get("errors", [])),
             run_metadata=dict(job.get("run_metadata", {})),
             run_mode=job.get("run_mode"),
+            profile=job.get("profile"),
             exact_match=job.get("exact_match"),
             # Falls back to the process total when the job predates the counter.
             llm_wait_s=round(token_bucket_wait_for_run(job["research_id"]), 1),

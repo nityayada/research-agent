@@ -3,6 +3,13 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "/api";
 /** "paper" = the query named one paper exactly; "field" = topic landscape. */
 export type RunMode = "paper" | "field";
 
+/**
+ * Corpus profile that sizes a field run: quick = 5 final / 7 parse (the
+ * cost-efficient default), standard = 8 / 12. Carried on a job so the reader
+ * knows how many papers the run was aiming for.
+ */
+export type CorpusProfile = "quick" | "standard";
+
 /** The paper an exact-title query resolved to, when it did. */
 export interface ExactMatch {
   paper_id: string | null;
@@ -17,6 +24,7 @@ export interface JobCreated {
   cached?: boolean;
   warning?: string | null;
   run_mode?: RunMode | null;
+  profile?: CorpusProfile | null;
   exact_match?: ExactMatch | null;
 }
 
@@ -45,11 +53,12 @@ export interface JobStatus {
   errors: string[];
   run_metadata: RunMetadata;
   run_mode?: RunMode | null;
+  profile?: CorpusProfile | null;
   exact_match?: ExactMatch | null;
   /**
-   * Seconds this run has spent blocked on the provider's token budget.
-   *
-   * Separate from `run_metadata.llm_degraded` on purpose: a minute-level
+* Seconds this run has spent blocked on the provider's token budget.
+  *
+  * Separate from `run_metadata.llm_degraded` on purpose: a minute-level
    * throttle is transient and the run is healthy, so showing it as degraded
    * would report a working run as broken. The UI shows this as "waiting on the
    * provider", not as a failure.
@@ -389,10 +398,14 @@ export class ApiUnreachableError extends Error {
   }
 }
 
-export function submitTopic(topic: string, mode: RequestedMode = "auto"): Promise<JobCreated> {
+export function submitTopic(
+  topic: string,
+  mode: RequestedMode = "auto",
+  profile?: CorpusProfile,
+): Promise<JobCreated> {
   return request<JobCreated>("/research", {
     method: "POST",
-    body: JSON.stringify({ topic, mode }),
+    body: JSON.stringify({ topic, mode, profile }),
   });
 }
 

@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -213,6 +214,13 @@ class Settings(BaseSettings):
     # small for cost reasons: extraction is the dominant expense of a run
     # (provider OTPM and daily-token budgets), so every extra pool slot is paid
     # for even when the paper later fails or drops out.
+    # Quality over breadth vs. cost. "quick" (Phase-3 default) parses 7 to
+    # find 5 final papers; "standard" is the pre-Phase-3 8/12 size, kept for
+    # corpora where breadth matters more than provider budget. A request-level
+    # profile on POST /research wins over this env default.
+    CORPUS_PROFILE: Literal["quick", "standard"] = "quick"
+    QUICK_PARSE_POOL_COUNT: int = 7
+    QUICK_FINAL_PAPER_COUNT: int = 5
     PARSE_POOL_COUNT: int = 12
     FINAL_PAPER_COUNT: int = 8
     # Single-paper mode. The query already named the paper, so there is nothing

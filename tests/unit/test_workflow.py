@@ -261,10 +261,11 @@ async def test_rank_node_guarantees_canonical_into_pool():
 
 @pytest.mark.asyncio
 async def test_rank_node_pool_never_exceeds_parse_pool():
-    # Canonical guarantee must evict, not grow: pool stays at PARSE_POOL_COUNT.
-    from research_agent.config.settings import settings
+    # Canonical guarantee must evict, not grow: pool stays at the effective
+    # profile's parse pool (quick by default -> 7).
+    from research_agent.ranking.pipeline import resolve_corpus_limits
 
-    cap = settings.PARSE_POOL_COUNT
+    cap, _ = resolve_corpus_limits("field")
     pool = [make_paper(str(i)) for i in range(cap)]
     canonical = make_paper("1706.03762")
     canonical.is_canonical = True
@@ -283,10 +284,11 @@ async def test_select_node_never_exceeds_final_count():
     # cap complete papers + 1 canonical with no insight: canonical gets its
     # guaranteed slot by evicting the lowest-ranked paper, total stays at the
     # cap. Built from `cap` rather than a literal so the invariant is tested,
-    # not the current number.
-    from research_agent.config.settings import settings
+    # not the current number. Default profile is quick, so the cap is the
+    # quick final count, not the old 8-paper standard.
+    from research_agent.ranking.pipeline import resolve_corpus_limits
 
-    cap = settings.FINAL_PAPER_COUNT
+    _, cap = resolve_corpus_limits("field")
     scores = [0.9 - 0.01 * i for i in range(cap)]
     normals = []
     for i, score in enumerate(scores):
@@ -526,7 +528,13 @@ async def test_extract_node_failure_yields_failed_status_not_fake():
         {"paper_id": "1", "text": "t", "sections": []},
         {"paper_id": "2", "text": "t", "sections": []},
     ]
-    with patch.object(nodes, "extract_insights", AsyncMock(side_effect=failure)):
+    with (
+        patch.object(nodes, "extract_insights", AsyncMock(side_effect=failure)),
+        # Pin the process-wide degraded flag off: a background API-job thread
+        # can set it mid-run, which would make the lazy extract loop stop after
+        # the first degraded record and flip this test spuriously.
+        patch.object(nodes, "is_llm_degraded", return_value=False),
+    ):
         out = await nodes.extract_node(
             {**initial_state("RAG"), "selected_papers": papers, "documents": docs}
         )
@@ -546,6 +554,71 @@ async def test_extract_node_failure_yields_failed_status_not_fake():
         row = session.query(store.PaperModel).filter_by(paper_id="1").one_or_none()
         assert row is not None
         assert row.analysis_status == "analysis_degraded"
+
+
+@pytest.mark.asyncio
+async def test_extract_node_stops_once_the_profile_target_is_met():
+    """Phase 3: extraction is lazy. A pool bigger than the quick profile can
+    absorb only burns calls until the final count is met, then cancels the
+    rest. Canonical papers are prioritized (extracted first)."""
+    from research_agent.config.settings import settings
+
+    _, extract_target = resolve_from_builtin()
+    papers = [make_paper(str(i)) for i in range(9)]
+    papers[0].is_canonical = True
+    docs = [{"paper_id": p.paper_id, "text": "t", "sections": []} for p in papers]
+
+    async def fake_extract(paper, *args, **kwargs):
+        return make_insight(paper.paper_id)
+
+    with (
+        patch.object(nodes, "extract_insights", side_effect=fake_extract) as mock,
+        patch.object(nodes, "is_llm_degraded", return_value=False),
+    ):
+        out = await nodes.extract_node(
+            {**initial_state("RAG"), "selected_papers": papers, "documents": docs}
+        )
+    call_order = [c.args[0].paper_id for c in mock.call_args_list]
+    assert call_order[0] == "0"  # canonical first
+    # One whole concurrency wave of overshoot is allowed; the tail is not run.
+    assert len(call_order) <= extract_target + settings.LLM_MAX_CONCURRENT_ANALYSES
+    assert len(call_order) < len(papers)  # the back half of the pool never burned quota
+    assert len(out["paper_insights"]) == len(call_order)
+    assert out["run_metadata"]["extract_target"] == extract_target
+    assert out["run_metadata"]["extract_attempted"] == len(call_order)
+
+
+@pytest.mark.asyncio
+async def test_extract_node_halts_immediately_when_degraded():
+    """Phase 3: as soon as the LLM reports a spent quota the loop stops and
+    cancels in-flight work instead of fabricating abstract-only summaries for
+    the whole pool. This is what keeps a degraded run from burning the rest of
+    the run's budget on placeholder records."""
+    from research_agent.config.settings import settings
+
+    papers = [make_paper(str(i)) for i in range(6)]
+    docs = [{"paper_id": p.paper_id, "text": "t", "sections": []} for p in papers]
+
+    async def fake_extract(paper, *args, **kwargs):
+        return make_insight(paper.paper_id)
+
+    with (
+        patch.object(nodes, "extract_insights", side_effect=fake_extract) as mock,
+        patch.object(nodes, "is_llm_degraded", return_value=True),
+    ):
+        out = await nodes.extract_node(
+            {**initial_state("RAG"), "selected_papers": papers, "documents": docs}
+        )
+    # Only the initial concurrency wave ran; the remaining papers were skipped.
+    assert mock.await_count == settings.LLM_MAX_CONCURRENT_ANALYSES
+    assert len(out["paper_insights"]) == settings.LLM_MAX_CONCURRENT_ANALYSES
+    assert out["run_metadata"]["extract_attempted"] == settings.LLM_MAX_CONCURRENT_ANALYSES
+
+
+def resolve_from_builtin():
+    from research_agent.ranking.pipeline import resolve_corpus_limits
+
+    return resolve_corpus_limits("field")
 
 
 @pytest.mark.asyncio
@@ -728,12 +801,18 @@ async def test_citations_node_records_enrichment_failure():
     ):
         out = await nodes.citations_node({**initial_state("RAG"), "candidate_papers": papers})
     assert out["run_metadata"]["cited_count"] == 0
-    assert any("s2 throttled" in e for e in out["errors"])
+    # Recorded as metadata, never as an `errors` entry: `errors` is what
+    # record_run_node reads to decide the run is degraded, and a throttled
+    # Semantic Scholar is not a spent LLM budget (invariants 6 and 12).
+    assert "errors" not in out
+    assert out["run_metadata"]["citations_unavailable"] is True
+    assert "s2 throttled" in out["run_metadata"]["citations_error"]
 
 
 @pytest.mark.asyncio
 async def test_map_node_records_mapping_failure_reasons():
-    async def fake_themes(insights, errors=None):
+    async def fake_themes(insights, errors=None, max_themes=None):
+        assert max_themes == 3  # quick profile: a 5-paper corpus gets ~3 themes
         if errors is not None:
             errors.append("LLMDegradedError: model retired")
         return []

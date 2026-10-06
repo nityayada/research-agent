@@ -52,6 +52,7 @@ from research_agent.ranking.pipeline import (
     is_usable_insight,
     rank_papers,
     resolve_corpus_limits,
+    resolve_max_themes,
     select_final_papers,
 )
 from research_agent.storage import db as store
@@ -68,6 +69,22 @@ _DISCOVERY_MAX_RESULTS = 25
 
 def _errors(state: ResearchWorkflowState) -> list[str]:
     return list(state.get("errors", []))
+
+
+def _is_advisory_error(error: str) -> bool:
+    """True for a failure that degrades no property of the output.
+
+    Citations only add a number beside a paper: they gate no ranking decision,
+    no extraction, and no evidence quote, so a throttled Semantic Scholar must
+    not turn the run's status into ``degraded``. Status is reserved for a
+    genuinely spent LLM budget (invariants 6 and 12); a citation failure is
+    reported as ``citations_unavailable`` in ``run_metadata`` instead.
+
+    Matched on content rather than on which node appended it, because the API
+    failure path merges errors from callers that are not ``citations_node``.
+    """
+    lowered = error.casefold()
+    return lowered.startswith("citations:") or "citation enrichment failed" in lowered
 
 
 def _attach_timings(meta: dict) -> None:
@@ -239,9 +256,15 @@ async def citations_node(state: ResearchWorkflowState) -> dict:
     meta = dict(state.get("run_metadata", {}))
     meta.update({"cited_count": len(counts)})
     out: dict = {"candidate_papers": candidates, "run_metadata": meta}
-    # A silent cited_count=0 hid a throttled Semantic Scholar; say why.
+    # A silent cited_count=0 hid a throttled Semantic Scholar; say why. The
+    # reason goes into run_metadata rather than `errors`, because record_run_node
+    # reads any entry in `errors` as a reason to set status=degraded -- and a
+    # throttled citation provider is not a spent LLM budget (invariants 6, 12).
+    # It stays readable through run_metadata, so cited_count=0 remains
+    # distinguishable from never having looked (invariant 5).
     if cit_errors:
-        out["errors"] = [*_errors(state), *cit_errors]
+        meta["citations_unavailable"] = True
+        meta["citations_error"] = "; ".join(cit_errors)
     return out
 
 
@@ -270,7 +293,7 @@ async def rank_node(state: ResearchWorkflowState) -> dict:
     # Resolved from run_mode rather than read from the global setting, so a
     # single-paper run gets a one-paper pool and a field run gets a superset
     # wide enough to still fill its final count after failures.
-    parse_pool_size, _ = resolve_corpus_limits(state.get("run_mode"))
+    parse_pool_size, _ = resolve_corpus_limits(state.get("run_mode"), state.get("profile"))
     try:
         # Rank a superset (parse pool) so PDF/OCR failures later can't shrink
         # the final landscape below the final count.
@@ -674,15 +697,83 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
 
     insights: list = []
     failed_ids: list[str] = []
-    for insight, problems in await asyncio.gather(*[_bounded(paper, doc) for paper, doc in pairs]):
-        errors.extend(problems)
-        if insight is not None:
-            insights.append(insight)
-            status = getattr(insight, "status", None)
-            status_value = status.value if isinstance(status, PaperAnalysisStatus) else status
+    # Lazy rank-ordered extraction. parse already downloaded every pool paper,
+    # but the LLM analysis is the run's dominant cost, so behind-schedule work
+    # stops the moment the profile's final count is met. Canonical (milestone)
+    # papers are explicitly requested and always analyzed first; the rest go in
+    # rank order, so a failure just falls through to the next-ranked paper
+    # (backfill) instead of shrinking the set.
+    _, extract_target = resolve_corpus_limits(state.get("run_mode"), state.get("profile"))
+    order = {p.paper_id: i for i, p in enumerate(state.get("ranked_papers", []))}
+
+    def _work_order(paper: PaperMetadata) -> tuple[int, int]:
+        return (0 if paper.is_canonical else 1, order.get(paper.paper_id, 1 << 30))
+
+    pairs.sort(key=lambda t: _work_order(t[0]))
+
+    attempted = 0
+    usable = 0
+    concurrency = settings.LLM_MAX_CONCURRENT_ANALYSES
+    pending = iter(pairs)
+    # Track the launch index per task so results are emitted in deterministic
+    # paper order (pairs order): concurrent completions otherwise interleave
+    # [second_wave, first_wave] and reorder everything downstream.
+    task_index: dict[asyncio.Task, int] = {}
+    in_flight: set[asyncio.Task] = set()
+    results: list[tuple[int, object | None, list[str]]] = []
+
+    def _launch_next() -> bool:
+        nonlocal attempted
+        try:
+            paper, doc = next(pending)
+        except StopIteration:
+            return False
+        task = asyncio.create_task(_bounded(paper, doc))
+        task_index[task] = attempted  # launch order, 0-based
+        in_flight.add(task)
+        attempted += 1
+        return True
+
+    while len(in_flight) < concurrency and _launch_next():
+        pass
+
+    while in_flight:
+        done, _ = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            in_flight.discard(task)
+            index = task_index.pop(task)
+            if task.cancelled():
+                continue
+            insight, problems = task.result()
+            results.append((index, insight, problems))
+            if insight is None:
+                continue
+            status_value = _status_value(insight)
             if status_value != PaperAnalysisStatus.ANALYSIS_COMPLETE.value:
                 failed_ids.append(insight.paper_id)
+            elif _usable_insight(insight):
+                usable += 1
+        # Stop burning quota once the target is met (further work can only add
+        # redundancy) or as soon as the LLM goes degraded (more calls would only
+        # fabricate abstract-only summaries). Either way cancel in-flight work
+        # so none of it keeps charging the provider.
+        if usable >= extract_target or is_llm_degraded():
+            for task in in_flight:
+                task.cancel()
+            await asyncio.gather(*in_flight, return_exceptions=True)
+            break
+        while len(in_flight) < concurrency and _launch_next():
+            pass
+
+    # Emit in pairs order regardless of which task finished first.
+    results.sort(key=lambda r: r[0])
+    insights = [r[1] for r in results if r[1] is not None]
+    for _, _, problems in results:
+        errors.extend(problems)
+
     meta = dict(state.get("run_metadata", {}))
+    meta["extract_target"] = extract_target
+    meta["extract_attempted"] = attempted
     degraded_count = sum(
         1
         for i in insights
@@ -693,10 +784,12 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
         # a paper that parsed fine but failed LLM analysis belongs here too.
         prior = list(meta.get("failed_papers", []))
         meta["failed_papers"] = sorted(set(prior) | set(failed_ids))
+        # `attempted`, not len(pairs): papers the target stop never launched
+        # were not analyzed, so they must not be counted as failures.
         errors.append(
-            f"extract: {len(failed_ids)}/{len(pairs)} paper(s) lack full-text analysis "
-            f"({', '.join(sorted(failed_ids)[:8])}); retry analysis without "
-            "re-downloading once the cause is fixed"
+            f"extract: {len(failed_ids)}/{attempted} analyzed paper(s) lack full-text "
+            f"analysis ({', '.join(sorted(failed_ids)[:8])}); retry analysis "
+            "without re-downloading once the cause is fixed"
         )
         if degraded_count:
             errors.append(
@@ -771,7 +864,9 @@ async def select_node(state: ResearchWorkflowState) -> dict:
         # won its slot (diversity / rank_fill / top_up) so selection_reason is
         # grounded in the real pass.
         diversity_reasons: dict[str, str] = {}
-        parse_pool_size, final_count = resolve_corpus_limits(state.get("run_mode"))
+        parse_pool_size, final_count = resolve_corpus_limits(
+            state.get("run_mode"), state.get("profile")
+        )
         selected, selected_insights = select_final_papers(
             insights,
             papers_by_id,
@@ -884,7 +979,11 @@ async def map_node(state: ResearchWorkflowState) -> dict:
         theme_errors: list[str] = []
         rel_errors: list[str] = []
         themes, relationships = await asyncio.gather(
-            detect_themes(insights, errors=theme_errors),
+            detect_themes(
+                insights,
+                errors=theme_errors,
+                max_themes=resolve_max_themes(state.get("run_mode"), state.get("profile")),
+            ),
             detect_relationships(insights, errors=rel_errors),
         )
         out: dict = {"themes": themes, "relationships": relationships}
@@ -1001,20 +1100,45 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             state.get("reading_path", []),
             topic_overview=topic_overview,
         )
-        complete = [i for i in insights if _complete_fulltext(i)]
+        # Completeness is judged on the FINAL set, not the parse pool: lazy
+        # extraction never analyzes pool papers that the target was already met
+        # with, so counting every insight would report the pool's successes as
+        # the landscape's and mask a shortfall in the selection.
+        selected_ids = {p.paper_id for p in selected}
+        complete = [
+            i for i in insights if i.paper_id in selected_ids and _complete_fulltext(i)
+        ]
         abstract_only = [
             i
             for i in insights
-            if _status_value(i) == PaperAnalysisStatus.ANALYSIS_COMPLETE.value
+            if i.paper_id in selected_ids
+            and _status_value(i) == PaperAnalysisStatus.ANALYSIS_COMPLETE.value
             and not _complete_fulltext(i)
         ]
         degraded = [
             i
-            for i in insights if _status_value(i) == PaperAnalysisStatus.ANALYSIS_DEGRADED.value
+            for i in insights
+            if i.paper_id in selected_ids
+            and _status_value(i) == PaperAnalysisStatus.ANALYSIS_DEGRADED.value
         ]
         failed = [
-            i for i in insights if _status_value(i) == PaperAnalysisStatus.ANALYSIS_FAILED.value
+            i
+            for i in insights
+            if i.paper_id in selected_ids
+            and _status_value(i) == PaperAnalysisStatus.ANALYSIS_FAILED.value
         ]
+        # A run whose final set came up short of its profile target is PARTIAL,
+        # never COMPLETE -- but only when the pool was big enough to have met
+        # it. A pool smaller than the target means the relevance floor shrank
+        # the corpus honestly, and a 3-paper landscape of 3 relevant papers is
+        # a complete answer, not a failure-with-fillers.
+        _, final_target = resolve_corpus_limits(state.get("run_mode"), state.get("profile"))
+        pool_size = (state.get("run_metadata") or {}).get("parse_pool")
+        below_target = (
+            pool_size is not None
+            and pool_size >= final_target
+            and len(complete) < final_target
+        )
         theme_errors = [e for e in errors if e.startswith("map/themes")]
         rel_errors = [e for e in errors if e.startswith("map/relationships")]
         # Claims the overview could not use, reported like any other stage
@@ -1052,6 +1176,7 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
         elif (
             analysis_degraded
             or len(complete) < len(selected)
+            or below_target
             or themes_state != "complete"
             or rels_state != "complete"
             # "unavailable" is excluded on purpose: the deterministic line is
@@ -1062,6 +1187,32 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             overall = RunStatus.PARTIAL
         else:
             overall = RunStatus.COMPLETE
+        # Reproduce the exact majority cause in a machine-readable code, so a
+        # PARTIAL run can say which promise it missed rather than making the
+        # reader diff every pipeline_status field by hand.
+        reason: str | None = None
+        if not complete:
+            reason = "no_usable_papers"
+        elif below_target:
+            reason = "corpus_below_target"
+        elif analysis_degraded:
+            reason = "analyses_degraded"
+        elif len(complete) < len(selected):
+            reason = "canonical_placeholder"
+        elif themes_state != "complete":
+            reason = "themes_partial"
+        elif rels_state != "complete":
+            reason = "relationships_partial"
+        elif overview_state == "partial":
+            reason = "overview_partial"
+        if below_target:
+            errors = [
+                *errors,
+                (
+                    f"landscape: {len(complete)}/{final_target} final papers have "
+                    f"full-text analysis (pool {pool_size}); overall=partial"
+                ),
+            ]
         if failed:
             analysis_stage = "failed"
         elif analysis_degraded:
@@ -1082,6 +1233,7 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             "themes": themes_state,
             "relationships": rels_state,
             "overview": overview_state,
+            "reason": reason,
             "overall": overall.value,
         }
         meta.update(
@@ -1160,7 +1312,7 @@ def record_run_node(state: ResearchWorkflowState) -> dict:
     # found papers and could not synthesize them.
     if meta.get("no_relevant_papers"):
         status = "no_relevant_papers"
-    elif errors:
+    elif any(not _is_advisory_error(e) for e in errors):
         status = "degraded"
     else:
         status = "complete"

@@ -223,14 +223,21 @@ def _first_str(row: dict, *keys: str) -> str:
 
 
 def validate_themes(
-    raw: object, corpus_ids: set[str]
+    raw: object,
+    corpus_ids: set[str],
+    max_themes: int | None = None,
 ) -> tuple[list[ResearchTheme], list[str]]:
     """Keep only themes grounded in real papers.
 
     A theme is a claim that a group of these papers shares a direction. Naming a
     paper that is not in the corpus makes it unfalsifiable, and a theme left with
     no papers is just a label -- so both are dropped rather than shown.
+
+    ``max_themes`` caps the set a small corpus can support: a 5-paper quick
+    landscape hasn't the sample for a full taxonomy, and padding it would read
+    like a finding. The cap is recorded in ``problems``, never silent.
     """
+    cap = MAX_THEMES if max_themes is None else max_themes
     problems: list[str] = []
     rows = _as_rows(raw, _THEME_ROW_KEYS)
     kept: list[ResearchTheme] = []
@@ -271,9 +278,9 @@ def validate_themes(
                 ],
             )
         )
-    if len(kept) > MAX_THEMES:
-        problems.append(f"capped {len(kept)} themes at {MAX_THEMES}")
-        kept = kept[:MAX_THEMES]
+    if len(kept) > cap:
+        problems.append(f"capped {len(kept)} themes at {cap}")
+        kept = kept[:cap]
     return kept, problems
 
 
@@ -449,6 +456,7 @@ def _record(problems: list[str] | None, message: str) -> None:
 async def detect_themes(
     insights: list[PaperInsight],
     errors: list[str] | None = None,
+    max_themes: int | None = None,
 ) -> list[ResearchTheme]:
     """Detect themes grounded in the given papers.
 
@@ -534,7 +542,7 @@ async def detect_themes(
         return []
 
     corpus_ids = {i.paper_id for i in insights}
-    themes, problems = validate_themes(result, corpus_ids)
+    themes, problems = validate_themes(result, corpus_ids, max_themes=max_themes)
     for problem in problems:
         _record(errors, f"themes: {problem}")
     if not themes and not problems:

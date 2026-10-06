@@ -63,12 +63,26 @@ def test_pool_stays_above_the_final_count():
 
 
 def test_resolve_corpus_limits_is_mode_dependent():
-    field_pool, field_final = resolve_corpus_limits("field")
+    quick_pool, quick_final = resolve_corpus_limits("field")
+    std_pool, std_final = resolve_corpus_limits("field", profile="standard")
     paper_pool, paper_final = resolve_corpus_limits("paper")
-    assert (field_pool, field_final) == (settings.PARSE_POOL_COUNT, settings.FINAL_PAPER_COUNT)
+    # Phase-3 default is "quick": 7 parsed to find 5 final.
+    assert (quick_pool, quick_final) == (
+        settings.QUICK_PARSE_POOL_COUNT,
+        settings.QUICK_FINAL_PAPER_COUNT,
+    )
+    # The pre-Phase-3 8/12 size is opt-in, not the default.
+    assert (std_pool, std_final) == (settings.PARSE_POOL_COUNT, settings.FINAL_PAPER_COUNT)
     assert (paper_pool, paper_final) == (1, 1)
     # A single named paper cannot be outnumbered by its own pool.
     assert paper_final == 1
+
+
+def test_quick_pool_stays_above_its_final_count():
+    """The Phase-3 quick pool is still a superset: failures cannot shrink the
+    result below the final count."""
+    quick_pool, quick_final = resolve_corpus_limits("field", profile="quick")
+    assert quick_pool > quick_final
 
 
 def test_unknown_mode_falls_back_to_the_field_corpus_not_to_one_paper():
@@ -221,11 +235,12 @@ def test_paper_mode_context_is_a_sole_source():
 
 def test_context_records_what_the_run_asked_for():
     """final_target and the real corpus_size are both kept, so the UI can say
-    '6 of 8' instead of implying the cap was met."""
+    '6 of 5' instead of implying the cap was met."""
     papers = [_paper(str(i)) for i in range(5)]
     insights = [_insight(str(i)) for i in range(5)]
     ctx = build_corpus_context("field", papers, insights, parse_pool_size=12)
-    assert ctx.final_target == settings.FINAL_PAPER_COUNT
+    _, final_default = resolve_corpus_limits("field")
+    assert ctx.final_target == final_default
     assert ctx.parse_pool_size == 12
     assert ctx.corpus_size == 5
 

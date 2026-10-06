@@ -173,18 +173,38 @@ def is_usable_insight(insight: object) -> bool:
     )
 
 
-def resolve_corpus_limits(run_mode: str | None) -> tuple[int, int]:
-    """(parse_pool_size, final_count) for a run mode.
+def resolve_corpus_limits(
+    run_mode: str | None, profile: str | None = None
+) -> tuple[int, int]:
+    """(parse_pool_size, final_count) for a run mode and corpus profile.
 
     One resolver, because the two numbers are not independent. The pool is a
     superset that exists so PDF/OCR/extraction failures cannot shrink the result
     below the requested final count -- so a final count at or above the pool
     makes the cap a silent no-op, returning however many happened to survive
-    while reporting a number the run never reached.
+    while reporting a number the run never reached. ``profile`` (quick/standard)
+    is resolved once in the API and carried in state; without it the process
+    default applies. Paper mode needs no profile: the query named one paper.
     """
     if run_mode == "paper":
         return settings.PAPER_PARSE_POOL_COUNT, settings.PAPER_FINAL_PAPER_COUNT
+    resolved = settings.CORPUS_PROFILE if profile is None else profile
+    if resolved == "quick":
+        return settings.QUICK_PARSE_POOL_COUNT, settings.QUICK_FINAL_PAPER_COUNT
     return settings.PARSE_POOL_COUNT, settings.FINAL_PAPER_COUNT
+
+
+def resolve_max_themes(run_mode: str | None, profile: str | None = None) -> int:
+    """Theme cap for a run, so a smaller corpus doesn't get a padded taxonomy.
+
+    A quick landscape (5 papers) reports ~3 themes; a standard one (8) can
+    support the full MAX_THEMES. Fewer themes with a recorded drop reason is
+    honest -- a 5-paper corpus forced into 8 themes is restated filler.
+    """
+    if run_mode == "paper":
+        return 0
+    _, final_count = resolve_corpus_limits(run_mode, profile)
+    return 3 if final_count <= 5 else 8
 
 
 def corpus_tier(corpus_size: int) -> CorpusTier:

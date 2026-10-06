@@ -337,6 +337,38 @@ def test_record_run_node_reports_degraded_when_errors_accumulated(tmp_db):
     assert row["errors"] == ["map/themes: provider quota exhausted"]
 
 
+def test_record_run_node_does_not_degrade_on_citation_throttling(tmp_db):
+    """A throttled Semantic Scholar is not a spent LLM budget.
+
+    Both shapes a citation failure arrives in must be advisory: the one the
+    client appends itself and the one citations_node wraps around. The failure
+    stays visible in `errors` -- it is only the status that ignores it.
+    """
+    state = _state(
+        errors=[
+            "Semantic Scholar citation enrichment failed: HTTPStatusError: 429",
+            "citations: RuntimeError: connection reset",
+        ]
+    )
+    workflow_nodes.record_run_node(state)
+    row = store.load_run("run-1")
+    assert row["status"] == "complete"
+    assert len(row["errors"]) == 2
+
+
+def test_record_run_node_degrades_beside_an_advisory_citation_error(tmp_db):
+    """One real failure still degrades a run that also hit citation throttling."""
+    state = _state(
+        errors=[
+            "Semantic Scholar citation enrichment failed: HTTPStatusError: 429",
+            "map/themes: provider quota exhausted",
+        ]
+    )
+    workflow_nodes.record_run_node(state)
+    row = store.load_run("run-1")
+    assert row["status"] == "degraded"
+
+
 def test_record_run_node_reports_no_relevant_papers(tmp_db):
     """An empty result from a relevance floor is a different outcome from a run
     that found papers and could not synthesize them."""
