@@ -196,6 +196,10 @@ class Settings(BaseSettings):
     # Contact email for the arXiv User-Agent header (arXiv ToU asks for
     # identification so sysadmins can reach out instead of blocking).
     ARXIV_CONTACT_EMAIL: str | None = None
+    # Discovery result cache TTL. A clean, non-empty feed is deterministic
+    # enough to serve later runs or the exact-title probe without a second
+    # round-trip, but a TTL stops a hot topic going stale.
+    ARXIV_CACHE_HOURS: float = 24.0
 
     # Citation counts come from Semantic Scholar (discovery/citation_client.py),
     # which needs no API key and no polite-pool email. There is deliberately no
@@ -256,6 +260,12 @@ class Settings(BaseSettings):
     def arxiv_category_list(self) -> list[str] | None:
         cats = [c.strip() for c in self.ARXIV_CATEGORIES.split(",") if c.strip()]
         return cats or None
+
+    @property
+    def arxiv_cache_dir(self) -> Path:
+        """Where successful discovery pages live between runs (siblings to the
+        parsed-text cache, so a throwaway PARSED_CACHE_DIR stays throwaway)."""
+        return self.PARSED_CACHE_DIR / "arxiv"
 
     @property
     def arxiv_user_agent(self) -> str:

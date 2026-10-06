@@ -1,10 +1,13 @@
 """Unit tests for arXiv discovery (curl transport + stdlib Atom parsing)."""
 
+import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote_plus
 
 import pytest
 
+from research_agent.config.settings import settings
 from research_agent.discovery.arxiv_client import (
     FeedFetchError,
     _build_query_url,
@@ -46,6 +49,18 @@ SAMPLE_FEED = """<?xml version='1.0' encoding='UTF-8'?>
   </entry>
 </feed>
 """
+
+EMPTY_FEED = """<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns="http://www.w3.org/2005/Atom"></feed>"""
+
+
+@pytest.fixture(autouse=True)
+def _clean_arxiv_cache(tmp_path, monkeypatch):
+    """Discovery caches under PARSED_CACHE_DIR — every test gets a throwaway
+    dir so the real data/parsed cache is never written from tests, and cached
+    results cannot leak between tests."""
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path)
+    return tmp_path / "arxiv"
 
 
 def test_build_query_url():
@@ -424,3 +439,116 @@ def test_fetch_strips_response_headers_from_a_successful_body():
 
 def test_fetch_stripping_keeps_a_body_without_headers():
     assert _strip_response_headers(SAMPLE_FEED) == SAMPLE_FEED
+
+
+# --- discovery result cache (Phase 2) ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_serves_a_cached_feed_without_network(monkeypatch):
+    """A second lookup of the same query must not touch the wire at all."""
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=SAMPLE_FEED,
+    ):
+        first = await search_arxiv("RAG", max_results=5)
+    assert first[0].fetched_at is not None
+
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        side_effect=AssertionError("cache hit must not hit the network"),
+    ):
+        again = await search_arxiv("RAG", max_results=5)
+
+    assert [p.paper_id for p in again] == [p.paper_id for p in first]
+    # Provenance survives the round-trip: the cached entries keep the timestamp
+    # of the original fetch rather than the lookup time.
+    assert again[0].fetched_at == first[0].fetched_at
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_persists_a_successful_fetch(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path)
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=SAMPLE_FEED,
+    ):
+        await search_arxiv("RAG", max_results=5)
+
+    files = list((tmp_path / "arxiv").glob("*.json"))
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text())
+    assert len(payload["papers"]) == 2
+    assert payload["papers"][0]["paper_id"] == "2401.12345"
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_refetches_an_expired_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path)
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=SAMPLE_FEED,
+    ):
+        await search_arxiv("RAG", max_results=5)
+    path = next((tmp_path / "arxiv").glob("*.json"))
+    stale = json.loads(path.read_text())
+    stale["fetched_at"] = (
+        datetime.now(UTC) - timedelta(hours=30)
+    ).isoformat()
+    path.write_text(json.dumps(stale))
+
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=SAMPLE_FEED,
+    ) as fetch:
+        again = await search_arxiv("RAG", max_results=5)
+    assert fetch.call_count == 1
+    assert len(again) == 2
+
+    refreshed = json.loads(path.read_text())
+    assert datetime.fromisoformat(refreshed["fetched_at"]) > datetime.now(
+        UTC
+    ) - timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_treats_a_corrupt_cache_as_a_miss(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path)
+    (tmp_path / "arxiv").mkdir()
+    (tmp_path / "arxiv" / "0000.json").write_text("{not json")
+
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=SAMPLE_FEED,
+    ):
+        papers = await search_arxiv("RAG", max_results=5)
+    assert len(papers) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_does_not_cache_an_empty_feed(tmp_path, monkeypatch):
+    """An empty 200 could be a malformed feed or a transitional "no results":
+    memorising it would turn a transient nothing into a permanent one."""
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path)
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=EMPTY_FEED,
+    ):
+        papers = await search_arxiv("RAG", max_results=5)
+    assert papers == []
+    cache_dir = tmp_path / "arxiv"
+    assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_cache_key_is_per_url(tmp_path, monkeypatch):
+    """max_results/start carve the same query differently, so they must not
+    share a cache entry."""
+    monkeypatch.setattr(settings, "PARSED_CACHE_DIR", tmp_path)
+    with patch(
+        "research_agent.discovery.arxiv_client._fetch_feed_xml",
+        return_value=SAMPLE_FEED,
+    ):
+        await search_arxiv("RAG", max_results=5)
+        await search_arxiv("RAG", max_results=25)
+    assert len(list((tmp_path / "arxiv").glob("*.json"))) == 2

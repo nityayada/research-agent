@@ -11,16 +11,22 @@ macOS/Linux) and parse it with stdlib ``xml.etree``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import logging
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
 from research_agent.config.settings import settings
 from research_agent.models.schemas import PaperMetadata
 from research_agent.utils import timing
+
+logger = logging.getLogger(__name__)
 
 API_BASE = "https://export.arxiv.org/api/query"
 CURL_TIMEOUT = 30
@@ -264,6 +270,66 @@ def _entry_to_paper(entry: dict, fetched_at: datetime | None = None) -> PaperMet
     )
 
 
+# --- Discovery result cache (Phase 2) --------------------------------------
+# A clean arXiv feed for a fixed query is deterministic enough to serve later
+# fan-outs and the exact-title probe without a second round-trip. Keyed by the
+# full URL (query + categories + start + max_results), stored under the
+# parsed-text cache so a throwaway PARSED_CACHE_DIR keeps a cold measurement
+# cold. Only successful *non-empty* 200s are cached: an empty 200 could be a
+# malformed feed or a transitional "no results yet" and must not be memorised,
+# and errors never reach the cache at all.
+
+def _cache_path(url: str) -> Path:
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    return settings.arxiv_cache_dir / f"{digest}.json"
+
+
+def _read_cached_papers(url: str) -> list[PaperMetadata] | None:
+    """Cached papers for this exact URL, or None on any miss/staleness."""
+    path = _cache_path(url)
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text())
+        fetched_at = datetime.fromisoformat(raw["fetched_at"])
+        if (datetime.now(UTC) - fetched_at).total_seconds() > settings.ARXIV_CACHE_HOURS * 3600:
+            return None
+        return [_entry_to_paper(e, fetched_at) for e in raw["papers"]]
+    except Exception:  # noqa: BLE001 - a corrupt/unreadable cache is a miss
+        return None
+
+
+def _write_cached_papers(
+    url: str, papers: list[PaperMetadata], fetched_at: datetime
+) -> None:
+    """Persist a successful non-empty fetch. Best-effort: discovery must never
+    fail because a cache write did."""
+    if not papers:
+        return
+    try:
+        path = _cache_path(url)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        transient = path.with_suffix(".tmp")
+        # fetched_at is stored run-level and restored on read, so drop it from
+        # the per-paper dicts (json cannot serialize the datetime anyway).
+        papers_serializable = [
+            {k: v for k, v in p.model_dump().items() if k != "fetched_at"}
+            for p in papers
+        ]
+        transient.write_text(
+            json.dumps(
+                {
+                    "fetched_at": fetched_at.isoformat(),
+                    "papers": papers_serializable,
+                }
+            )
+        )
+        transient.replace(path)
+    except Exception:  # best-effort: discovery must never fail because a cache
+        # write did; the next lookup simply refetches.
+        logger.debug("arxiv result cache write failed", exc_info=True)
+
+
 async def _fetch_query(query: str, max_results: int, start: int = 0) -> list[PaperMetadata]:
     url = _build_query_url(
         query, max_results, start, categories=settings.arxiv_category_list
@@ -288,11 +354,20 @@ def _backoff_for(exc: FeedFetchError, attempt: int) -> float:
 async def search_arxiv(
     query: str, max_results: int = 25, start: int = 0, max_attempts: int | None = None
 ) -> list[PaperMetadata]:
+    url = _build_query_url(
+        query, max_results, start, categories=settings.arxiv_category_list
+    )
+    cached = _read_cached_papers(url)
+    if cached is not None:
+        return cached
     delay = settings.ARXIV_DELAY
     attempts = max_attempts or _RATE_LIMIT_ATTEMPTS
     for attempt in range(attempts):
         try:
-            return await _fetch_query(query, max_results, start)
+            papers = await _fetch_query(query, max_results, start)
+            if papers:
+                _write_cached_papers(url, papers, papers[0].fetched_at)
+            return papers
         except FeedFetchError as exc:
             # Transient failures (rate limits + no-response timeouts) get
             # exponential backoff; hard HTTP errors fail fast. The ladder itself
