@@ -24,6 +24,7 @@ from research_agent.config.settings import settings
 from research_agent.extraction.figure_context import build_figure_context
 from research_agent.llm.router import get_router
 from research_agent.models.schemas import ArchitectureGraph, PaperMetadata
+from research_agent.utils import timing
 
 _log = logging.getLogger(__name__)
 
@@ -269,15 +270,19 @@ async def extract_architecture_graph(
         return _shrink_for_request(text, paper.title, scope, figures)
 
     try:
-        result, provenance = await router.complete_json(
-            messages,
-            _GRAPH_SCHEMA,
-            max_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
-            temperature=0.3,
-            stage="graph",
-            paper_id=paper.paper_id,
-            on_context_length=_shrink,
-        )
+        # Tracked separately from insight extraction: the graph call sends the
+        # untruncated digest and is the single largest request in the run, so
+        # it is usually the request that eats the provider's minute budget.
+        with timing.stage("graph_call"):
+            result, provenance = await router.complete_json(
+                messages,
+                _GRAPH_SCHEMA,
+                max_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
+                temperature=0.3,
+                stage="graph",
+                paper_id=paper.paper_id,
+                on_context_length=_shrink,
+            )
     except Exception as exc:  # noqa: BLE001
         _log.warning(
             "graph %s: standalone graph call failed (%s: %s); keeping the "

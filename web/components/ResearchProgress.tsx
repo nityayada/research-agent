@@ -107,6 +107,25 @@ function stepStates(stage: string): StepState[] {
   return STEPS.map((_, i) => (i < current ? "done" : i === current ? "active" : "pending"));
 }
 
+/**
+ * Seconds of provider throttling, or null when there is nothing to report.
+ *
+ * Read from the top-level field rather than run_metadata because throttle time
+ * is a property of the request stream, not of the run's own counters, and
+ * keeping it separate is what stops it being mistaken for degradation.
+ */
+function waitSecondsFor(status: JobStatus): number | null {
+  const value = status.llm_wait_s;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function formatWait(seconds: number): string {
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const mins = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return rest > 0 ? `${mins}m ${rest}s` : `${mins}m`;
+}
+
 export default function ResearchProgress({ status }: { status: JobStatus }) {
   const meta = status.run_metadata ?? {};
   const states = stepStates(status.stage);
@@ -114,6 +133,7 @@ export default function ResearchProgress({ status }: { status: JobStatus }) {
   const modeKey: string = status.run_mode ?? (typeof meta.mode === "string" ? meta.mode : "");
   const mode = MODE_LABELS[modeKey];
   const started = num(meta, "started_epoch");
+  const waitSeconds = waitSecondsFor(status);
 
   return (
     <section aria-labelledby="progress-heading" className="max-w-app-reading">
@@ -132,6 +152,21 @@ export default function ResearchProgress({ status }: { status: JobStatus }) {
           {done ? "Assembling the landscape" : "Working through the literature"}
         </span>
       </p>
+
+      {/*
+        Provider throttle, reported as its own signal rather than folded into
+        the degraded banner. A minute-level token-budget wait is transient: the
+        window resets on its own and the run is healthy, so it must never read
+        as a failure. Without this line a run that spent 8 of 25 minutes asleep
+        in the token bucket looks identical to a run that has stalled.
+      */}
+      {waitSeconds != null && waitSeconds >= 1 && (
+        <p className="mt-2 text-small text-app-muted">
+          <span className="text-app-accent">Waiting on the provider</span> ·{" "}
+          {formatWait(waitSeconds)} of this run spent paused for rate limits. It is
+          still progressing.
+        </p>
+      )}
 
       <div className="mt-5 h-px w-full overflow-hidden bg-app-border" aria-hidden="true">
         <div className="h-full w-1/4 bg-app-accent [animation:app-slide_1.7s_ease-in-out_infinite]" />

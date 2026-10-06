@@ -26,6 +26,7 @@ from research_agent.config.settings import settings
 from research_agent.extraction.figures import detect_figures
 from research_agent.models.schemas import PaperMetadata
 from research_agent.storage import db as store
+from research_agent.utils import timing
 
 _log = logging.getLogger(__name__)
 
@@ -789,15 +790,18 @@ def process_paper(paper: PaperMetadata) -> dict:
     # deleted after extraction (arXiv ToU: no storing/serving PDFs).
     safe_id = "".join(c if c.isalnum() or c in "._-" else "_" for c in paper.paper_id)
     with TemporaryDirectory(prefix="rag_paper_") as tmp:
-        pdf_path = download_pdf(paper.pdf_url, dest=Path(tmp) / f"{safe_id}.pdf")
+        with timing.stage("pdf_download"):
+            pdf_path = download_pdf(paper.pdf_url, dest=Path(tmp) / f"{safe_id}.pdf")
 
         try:
-            parsed = parse_pdf(pdf_path)
+            with timing.stage("pdf_parse"):
+                parsed = parse_pdf(pdf_path)
             quality = check_quality(parsed)
 
             if not quality["passed"]:
                 try:
-                    ocr_result = ocr_fallback(pdf_path)
+                    with timing.stage("ocr"):
+                        ocr_result = ocr_fallback(pdf_path)
                     parsed["text"] = ocr_result["text"]
                     parsed["page_texts"] = ocr_result["page_texts"]
                     parsed["sections"] = ocr_result["sections"]
@@ -812,14 +816,16 @@ def process_paper(paper: PaperMetadata) -> dict:
             # keeping it. process_paper is sync and reached via
             # asyncio.to_thread, so this thread has no running loop and
             # asyncio.run owns the event loop for the duration safely.
-            _read_figure_vision(parsed, pdf_path)
+            with timing.stage("vision"):
+                _read_figure_vision(parsed, pdf_path)
             parsed["cached"] = False
             save_parsed_cache(paper.paper_id, parsed)
             _save_stored_extraction(paper, parsed)
             return parsed
         except Exception:  # noqa: BLE001
             try:
-                ocr_result = ocr_fallback(pdf_path)
+                with timing.stage("ocr"):
+                    ocr_result = ocr_fallback(pdf_path)
                 _stamp_provenance(ocr_result, pdf_path)
                 ocr_result["cached"] = False
                 save_parsed_cache(paper.paper_id, ocr_result)

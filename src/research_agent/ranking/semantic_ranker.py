@@ -5,6 +5,7 @@ from sentence_transformers import SentenceTransformer
 from research_agent.config.settings import settings
 from research_agent.models.schemas import PaperMetadata
 from research_agent.ranking.bm25_rank import normalize_scores
+from research_agent.utils import timing
 
 
 class EmbeddingRanker:
@@ -22,11 +23,18 @@ class EmbeddingRanker:
         model, and an unused ranker cost a real network round trip.
         """
         if self._model is None:
-            self._model = SentenceTransformer(self.model_name)
+            # Split from encode() on purpose: the first call pays a one-off
+            # ~90MB weight load that later calls never repeat, and a cold run
+            # that looks slow in ranking is usually this line.
+            with timing.stage("embed_load"):
+                self._model = SentenceTransformer(self.model_name)
         return self._model
 
     def encode(self, texts: list[str]) -> list[list[float]]:
-        embeddings = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=False)
+        with timing.stage("embed_compute"):
+            embeddings = self.model.encode(
+                texts, convert_to_numpy=True, normalize_embeddings=False
+            )
         return [list(e) if hasattr(e, "__iter__") else e for e in embeddings]
 
     def rank(

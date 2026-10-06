@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -21,14 +22,38 @@ from research_agent.llm.client import (
     is_llm_degraded,
     last_llm_error,
     reset_llm_availability,
+    token_bucket_throttled_for_run,
+    token_bucket_wait_calls,
+    token_bucket_wait_for_run,
+    token_bucket_wait_total,
 )
 from research_agent.llm.router import reset_router
 from research_agent.storage import db as store
+from research_agent.utils import timing
 from research_agent.workflows import nodes as workflow_nodes
 from research_agent.workflows.graph import build_graph
 from research_agent.workflows.state import initial_state
 
 _log = logging.getLogger(__name__)
+
+
+def _merge_probe_timing(meta: dict, probe_ms: float | None) -> None:
+    """Add the exact-match probe's wall clock to ``meta['stage_ms']``.
+
+    The probe runs before the run id is minted, so it never reaches the
+    run-scoped timing collector; it is measured here and merged afterwards.
+    Additive rather than overwriting, so a probe that is somehow recorded twice
+    still cannot erase a real measurement.
+    """
+    if probe_ms is None:
+        return
+    stage_ms = dict(meta.get("stage_ms") or {})
+    stage_ms["probe"] = round(stage_ms.get("probe", 0) + probe_ms)
+    meta["stage_ms"] = stage_ms
+    stage_count = dict(meta.get("stage_count") or {})
+    stage_count["probe"] = stage_count.get("probe", 0) + 1
+    meta["stage_count"] = stage_count
+
 
 # Node -> (stage label, progress) so the UI can show where a long run is.
 _NODE_PROGRESS: dict[str, tuple[str, float]] = {
@@ -133,6 +158,12 @@ class JobStatus(BaseModel):
     run_metadata: dict[str, Any] = Field(default_factory=dict)
     run_mode: str | None = None
     exact_match: dict[str, Any] | None = None
+    # Seconds this run has spent blocked on the provider's token budget.
+    # Reported separately from run_metadata.llm_degraded on purpose: throttling
+    # is transient and the run is healthy, so folding it into the degraded flag
+    # would misreport a working run as a failed one. See the degraded-vs-wait
+    # distinction in llm/client.py.
+    llm_wait_s: float = 0.0
 
 
 def _dump_paper(paper: Any) -> dict:
@@ -292,6 +323,7 @@ def create_app() -> FastAPI:
                 # The actual LLM failure reason (if any) so paper pages can
                 # name the cause instead of guessing "quota or parse issue".
                 meta["llm_error"] = last_llm_error()
+                _merge_probe_timing(meta, job.get("probe_ms"))
                 job["result"] = final
                 job["errors"] = list(final.get("errors", []))
                 job["run_metadata"] = meta
@@ -303,6 +335,22 @@ def create_app() -> FastAPI:
                 job["status"] = "failed"
                 job["stage"] = "failed"
                 job["error"] = str(exc)
+                # A failed run is exactly when someone needs the timings: keep
+                # whatever the stages managed to record before the failure.
+                meta = dict(job.get("run_metadata", {}))
+                # Pass the run id explicitly. This handler runs outside the
+                # graph's ``_bound_to_run``, so no run is bound here and the
+                # ambient lookup would read the UNATTRIBUTED bucket -- losing
+                # every timing the stages recorded under their real run id.
+                meta.update(timing.snapshot(research_id))
+                meta["token_bucket_wait_ms"] = round(
+                    token_bucket_wait_for_run(research_id) * 1000
+                )
+                meta["token_bucket_throttled_ms"] = round(
+                    token_bucket_throttled_for_run(research_id) * 1000
+                )
+                _merge_probe_timing(meta, job.get("probe_ms"))
+                job["run_metadata"] = meta
             # The graph's record_run node never ran, so the run left no trace:
             # the job dict is in-memory and dies with this process. Recording the
             # failure here is the only evidence the run happened at all, and a run
@@ -318,12 +366,15 @@ def create_app() -> FastAPI:
         # and the graph can skip the field-only stages.
         exact_match: Any | None = None
         probe_problem: str | None = None
+        probe_ms: float | None = None
         if req.mode in ("auto", "paper"):
+            probe_started = time.perf_counter()
             try:
                 probe = await probe_exact_paper_match(req.topic)
             except Exception as exc:  # noqa: BLE001
                 _log.info("exact-match lookup failed for %r: %s", req.topic, exc)
                 probe = ExactMatchProbe(None, failed=True)
+            probe_ms = (time.perf_counter() - probe_started) * 1000
             exact_match = probe.match
             if probe.timed_out:
                 probe_problem = (
@@ -383,6 +434,10 @@ def create_app() -> FastAPI:
                 "error": None,
                 "errors": [],
                 "pre_warning": pre_warning,
+                # The probe runs before the run id exists, so its wall clock
+                # cannot ride the run-scoped timing collector. Carried on the job
+                # and folded into run_metadata.stage_ms by _run_job instead.
+                "probe_ms": probe_ms,
                 "run_mode": run_mode,
                 "exact_match": _exact_match_payload(exact_match)
                 if exact_match is not None
@@ -420,6 +475,8 @@ def create_app() -> FastAPI:
             run_metadata=dict(job.get("run_metadata", {})),
             run_mode=job.get("run_mode"),
             exact_match=job.get("exact_match"),
+            # Falls back to the process total when the job predates the counter.
+            llm_wait_s=round(token_bucket_wait_for_run(job["research_id"]), 1),
         )
 
     @app.get("/research/{research_id}/landscape")
@@ -470,6 +527,11 @@ def create_app() -> FastAPI:
             "llm_degraded": is_llm_degraded(),
             "llm_error": last_llm_error(),
             "llm_health": cached,
+            # Throttle visibility. Kept apart from llm_degraded because a
+            # minute-level token-budget wait is transient: the window resets on
+            # its own and the run is healthy. These three say "slow", not "broken".
+            "llm_wait_s": round(token_bucket_wait_total(), 1),
+            "llm_wait_calls": token_bucket_wait_calls(),
         }
 
     @app.get("/llm-calls")

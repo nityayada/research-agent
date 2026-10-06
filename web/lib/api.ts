@@ -20,6 +20,21 @@ export interface JobCreated {
   exact_match?: ExactMatch | null;
 }
 
+/**
+ * A run's free-form metadata bag.
+ *
+ * Values include nested maps, not just scalars: `stage_ms`, `stage_count`, and
+ * `stage_ms_by_paper` are all objects keyed by stage (the last keyed again by
+ * paper id). The type allows records so callers can read those without
+ * asserting. `timing_unattributed` is a boolean flag set when a timing was
+ * recorded with no run bound, which indicates a wiring bug rather than a
+ * measurement.
+ */
+export type RunMetadata = Record<
+  string,
+  number | string | string[] | boolean | null | undefined | Record<string, number>
+>;
+
 export interface JobStatus {
   research_id: string;
   topic: string;
@@ -28,9 +43,18 @@ export interface JobStatus {
   progress: number;
   error: string | null;
   errors: string[];
-  run_metadata: Record<string, number | string | string[] | boolean>;
+  run_metadata: RunMetadata;
   run_mode?: RunMode | null;
   exact_match?: ExactMatch | null;
+  /**
+   * Seconds this run has spent blocked on the provider's token budget.
+   *
+   * Separate from `run_metadata.llm_degraded` on purpose: a minute-level
+   * throttle is transient and the run is healthy, so showing it as degraded
+   * would report a working run as broken. The UI shows this as "waiting on the
+   * provider", not as a failure.
+   */
+  llm_wait_s?: number;
 }
 
 export interface KeyPaper {

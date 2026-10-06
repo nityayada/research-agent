@@ -20,6 +20,7 @@ from urllib.parse import quote_plus
 
 from research_agent.config.settings import settings
 from research_agent.models.schemas import PaperMetadata
+from research_agent.utils import timing
 
 API_BASE = "https://export.arxiv.org/api/query"
 CURL_TIMEOUT = 30
@@ -298,12 +299,14 @@ async def search_arxiv(
             # is unchanged: a single 429 can be transient, and giving up on the
             # first one would lose recoverable results.
             if exc.status in _TRANSIENT_STATUS and attempt < attempts - 1:
-                await asyncio.sleep(_backoff_for(exc, attempt))
+                with timing.stage("arxiv_backoff_wait"):
+                    await asyncio.sleep(_backoff_for(exc, attempt))
                 continue
             raise
         except Exception:
             if attempt < attempts - 1:
-                await asyncio.sleep(delay * (attempt + 1))
+                with timing.stage("arxiv_backoff_wait"):
+                    await asyncio.sleep(delay * (attempt + 1))
             else:
                 raise
     return []

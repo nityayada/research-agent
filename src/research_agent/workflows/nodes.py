@@ -28,7 +28,11 @@ from research_agent.extraction.paper_extractor import (
     validate_insights,
 )
 from research_agent.extraction.pdf_processor import EXTRACTOR_VERSION, process_paper
-from research_agent.llm.client import is_llm_degraded
+from research_agent.llm.client import (
+    is_llm_degraded,
+    token_bucket_throttled_for_run,
+    token_bucket_wait_for_run,
+)
 from research_agent.llm.router import LLMAllModelsFailed
 from research_agent.mapping.landscape import generate_landscape
 from research_agent.mapping.reading_path import generate_reading_path
@@ -51,7 +55,9 @@ from research_agent.ranking.pipeline import (
     select_final_papers,
 )
 from research_agent.storage import db as store
+from research_agent.storage.db import current_run_id
 from research_agent.synthesis.topic_overview import generate_topic_overview
+from research_agent.utils import timing
 from research_agent.workflows.state import ResearchWorkflowState
 
 _log = logging.getLogger(__name__)
@@ -62,6 +68,31 @@ _DISCOVERY_MAX_RESULTS = 25
 
 def _errors(state: ResearchWorkflowState) -> list[str]:
     return list(state.get("errors", []))
+
+
+def _attach_timings(meta: dict) -> None:
+    """Fold this run's wall-clock breakdown and provider wait into ``meta``.
+
+    Called from the last node that returns run_metadata, so the numbers
+    describe every stage that ran. Both wait fields are tracked in the LLM
+    client because that is where the sleep actually happens, and both are
+    separate from ``llm_degraded`` on purpose -- a minute-level throttle is
+    transient and must not mark the run degraded.
+
+    ``token_bucket_wait_ms`` is a SUM (counts overlapping sleeps repeatedly,
+    unsafe to compare with elapsed time); ``token_bucket_throttled_ms`` is the
+    UNION (wall clock with at least one call blocked), which is the one to
+    compare against the run total.
+    """
+    run_id = current_run_id()
+    meta.update(timing.snapshot(run_id))
+    meta["token_bucket_wait_ms"] = round(token_bucket_wait_for_run(run_id) * 1000)
+    # Union of waits, not their sum: wall clock during which ≥1 call of this run
+    # was blocked. Compare this against total runtime; the summed value above
+    # counts overlapping sleeps repeatedly and must not be read as elapsed time.
+    meta["token_bucket_throttled_ms"] = round(
+        token_bucket_throttled_for_run(run_id) * 1000
+    )
 
 
 def _is_paper_mode(state: ResearchWorkflowState) -> bool:
@@ -83,7 +114,8 @@ async def expand_queries_node(state: ResearchWorkflowState) -> dict:
             "errors": errors,
         }
     try:
-        expanded = await expand_queries(topic)
+        with timing.stage("expand"):
+            expanded = await expand_queries(topic)
         queries = expanded.get("queries", [])
         canonical_titles = expanded.get("canonical_titles", [])
         reason = expanded.get("error")
@@ -146,12 +178,13 @@ async def discover_node(state: ResearchWorkflowState) -> dict:
     title_queries = [f'ti:"{topic}"'] if topic else []
     canonical_queries = [f'ti:"{t}"' for t in canonical_titles if t.strip()]
     try:
-        tasks: list = [
-            search_many([*queries, *title_queries], max_results_per_query=_DISCOVERY_MAX_RESULTS)
-        ]
-        if canonical_queries:
-            tasks.append(search_many(canonical_queries, max_results_per_query=25))
-        results = await asyncio.gather(*tasks)
+        with timing.stage("arxiv_search"):
+            tasks: list = [
+                search_many([*queries, *title_queries], max_results_per_query=_DISCOVERY_MAX_RESULTS)
+            ]
+            if canonical_queries:
+                tasks.append(search_many(canonical_queries, max_results_per_query=25))
+            results = await asyncio.gather(*tasks)
     except Exception as exc:  # noqa: BLE001
         return {"candidate_papers": [], "errors": [*_errors(state), f"discover: {exc}"]}
 
@@ -193,7 +226,8 @@ async def citations_node(state: ResearchWorkflowState) -> dict:
     candidates = state.get("candidate_papers", [])
     cit_errors: list[str] = []
     try:
-        counts = await enrich_citations([p.paper_id for p in candidates], errors=cit_errors)
+        with timing.stage("citations"):
+            counts = await enrich_citations([p.paper_id for p in candidates], errors=cit_errors)
     except Exception as exc:  # noqa: BLE001
         counts = {}
         cit_errors.append(f"citations: {type(exc).__name__}: {exc}")
@@ -251,9 +285,10 @@ async def rank_node(state: ResearchWorkflowState) -> dict:
             }
         else:
             floor_stats = {}
-            pool = await rank_papers(
-                candidates, topic, top_n=parse_pool_size, stats=floor_stats
-            )
+            with timing.stage("rerank"):
+                pool = await rank_papers(
+                    candidates, topic, top_n=parse_pool_size, stats=floor_stats
+                )
         # Canonical titles (milestone/founding papers) were explicitly requested
         # by the resourced query; guarantee them a parse slot even if keyword
         # relevance ranked them low. The cap is enforced after (evicting the
@@ -632,7 +667,10 @@ async def extract_node(state: ResearchWorkflowState) -> dict:
         async with semaphore:
             if delay_s:
                 await asyncio.sleep(delay_s)
-            return await _extract_one(paper, doc, deep_pass=paper.paper_id in deep_ids)
+            # Per-paper, because "one paper took 300s" and "twelve papers took
+            # 25s each" need different fixes and the same total hides which.
+            with timing.paper_stage("extract", paper.paper_id):
+                return await _extract_one(paper, doc, deep_pass=paper.paper_id in deep_ids)
 
     insights: list = []
     failed_ids: list[str] = []
@@ -1054,6 +1092,7 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
                 "mode": state.get("run_mode", "field"),
             }
         )
+        _attach_timings(meta)
         if not substantive:
             # The graph finished, so `status` stays "completed" (the API
             # contract depends on it) — but overall/pipeline_status say nothing
@@ -1072,7 +1111,9 @@ async def landscape_node(state: ResearchWorkflowState) -> dict:
             }
         return {"research_landscape": landscape, "run_metadata": meta, "errors": errors}
     except Exception as exc:  # noqa: BLE001
-        return {"errors": [*_errors(state), f"landscape: {exc}"]}
+        meta = dict(state.get("run_metadata", {}))
+        _attach_timings(meta)
+        return {"errors": [*_errors(state), f"landscape: {exc}"], "run_metadata": meta}
 
 
 def ensure_run_id(state: ResearchWorkflowState) -> dict:

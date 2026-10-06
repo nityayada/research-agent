@@ -1,6 +1,7 @@
 import asyncio
 import itertools
 import logging
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -79,6 +80,153 @@ def last_llm_error() -> str | None:
     """Plain-words reason for the current degraded state (None when the LLM
     is healthy). Used for UI error messages and run metadata."""
     return _LAST_LLM_ERROR
+
+
+# --- Throttle visibility -------------------------------------------------
+# _throttle() can sleep for up to _MAX_BUCKET_WAIT_S on a single call, and a
+# stage that is waiting looks exactly like a stage that has hung: the progress
+# UI has no way to tell a 47s provider throttle from a 47s stall. These
+# counters record the wait that actually happened so the API can surface it.
+#
+# This is deliberately NOT llm_degraded. A minute-level OTPM throttle is
+# transient -- the window resets by itself and the run is healthy -- so
+# folding it into the degraded flag would misreport a working run as a failed
+# one. Kept as its own signal, per the degraded-vs-wait distinction.
+_WAIT_LOCK = threading.Lock()
+_WAIT_TOTAL_S = 0.0
+_WAIT_CALLS = 0
+_WAIT_BY_RUN: dict[str, float] = {}
+
+# Union of wait intervals, per run and process-wide.
+#
+# `_WAIT_TOTAL_S` sums sleeps, which is not a time you can compare against wall
+# clock: extraction runs 12 papers concurrently, so twelve tasks sleeping 60s
+# each consume 60s of elapsed time, not 720s. Summed wait answers "how much
+# budget was spent waiting"; the union answers "how much of the run looked
+# stalled", which is the number that matters when asking what to optimise.
+# Keyed by run id, plus `_PROCESS` for the cross-run view.
+_PROCESS = "__process__"
+_UNION_BY_RUN: dict[str, float] = {}
+_ACTIVE_BY_RUN: dict[str, int] = {}
+_UNION_START_BY_RUN: dict[str, float] = {}
+
+
+def _begin_locked(key: str, now: float) -> None:
+    """Open a wait interval for `key`. Caller must hold `_WAIT_LOCK`."""
+    active = _ACTIVE_BY_RUN.get(key, 0)
+    if active == 0:
+        _UNION_START_BY_RUN[key] = now
+    _ACTIVE_BY_RUN[key] = active + 1
+
+
+def _end_locked(key: str, now: float) -> None:
+    """Close one wait interval for `key`. Caller must hold `_WAIT_LOCK`."""
+    active = _ACTIVE_BY_RUN.get(key, 0)
+    if active <= 0:
+        return
+    if active == 1:
+        start = _UNION_START_BY_RUN.pop(key, now)
+        _UNION_BY_RUN[key] = _UNION_BY_RUN.get(key, 0.0) + (now - start)
+        _ACTIVE_BY_RUN.pop(key, None)
+    else:
+        _ACTIVE_BY_RUN[key] = active - 1
+
+
+def begin_throttle_wait() -> str | None:
+    """Open a throttled-wall interval and return the run id it belongs to.
+
+    The run id is captured once here and passed back to ``end_throttle_wait``,
+    rather than re-read at the end: the two must name the same key even if the
+    contextvar is cleared while the call is in flight.
+    """
+    from research_agent.storage.db import current_run_id
+
+    run_id = current_run_id()
+    now = time.monotonic()
+    with _WAIT_LOCK:
+        _begin_locked(_PROCESS, now)
+        if run_id:
+            _begin_locked(run_id, now)
+    return run_id
+
+
+def end_throttle_wait(run_id: str | None) -> None:
+    """Close the interval opened by ``begin_throttle_wait``."""
+    now = time.monotonic()
+    with _WAIT_LOCK:
+        _end_locked(_PROCESS, now)
+        if run_id:
+            _end_locked(run_id, now)
+
+
+def token_bucket_throttled_total() -> float:
+    """Process-wide wall seconds during which at least one call was waiting."""
+    with _WAIT_LOCK:
+        return _UNION_BY_RUN.get(_PROCESS, 0.0)
+
+
+def token_bucket_throttled_for_run(run_id: str | None) -> float:
+    """Wall seconds this run looked stalled: ≥1 of its calls was sleeping.
+
+    Returns 0.0 for an unknown run rather than falling back to the process
+    total -- a caller reading a specific job wants that job's number, and a
+    substituted process figure would silently overstate it.
+    """
+    if run_id is None:
+        return token_bucket_throttled_total()
+    with _WAIT_LOCK:
+        return _UNION_BY_RUN.get(run_id, 0.0)
+
+
+def _note_throttle_wait(seconds: float) -> None:
+    """Record one throttle sleep. Attributed to the bound run when there is one."""
+    global _WAIT_TOTAL_S, _WAIT_CALLS
+    # Imported lazily: this module is the bottom of the import graph (the router
+    # imports it), so it must not pull storage in at module scope.
+    from research_agent.storage.db import current_run_id
+
+    run_id = current_run_id()
+    with _WAIT_LOCK:
+        _WAIT_TOTAL_S += seconds
+        _WAIT_CALLS += 1
+        if run_id:
+            _WAIT_BY_RUN[run_id] = _WAIT_BY_RUN.get(run_id, 0.0) + seconds
+
+
+def token_bucket_wait_total() -> float:
+    """Seconds this process has spent sleeping in the token bucket, all runs."""
+    with _WAIT_LOCK:
+        return _WAIT_TOTAL_S
+
+
+def token_bucket_wait_calls() -> int:
+    """How many calls have been paced by the token bucket, all runs."""
+    with _WAIT_LOCK:
+        return _WAIT_CALLS
+
+
+def token_bucket_wait_for_run(run_id: str | None) -> float:
+    """Seconds this one run spent sleeping in the token bucket.
+
+    Falls back to the process total when no run is bound, so a caller polling a
+    job always gets a number rather than a misleading zero.
+    """
+    with _WAIT_LOCK:
+        if run_id is None:
+            return _WAIT_TOTAL_S
+        return _WAIT_BY_RUN.get(run_id, 0.0)
+
+
+def reset_token_bucket_stats() -> None:
+    """Clear the counters. For tests and for measuring one run in isolation."""
+    global _WAIT_TOTAL_S, _WAIT_CALLS
+    with _WAIT_LOCK:
+        _WAIT_TOTAL_S = 0.0
+        _WAIT_CALLS = 0
+        _WAIT_BY_RUN.clear()
+        _UNION_BY_RUN.clear()
+        _ACTIVE_BY_RUN.clear()
+        _UNION_START_BY_RUN.clear()
 
 
 def _terminal_reason(exc: Exception) -> str | None:
@@ -545,8 +693,16 @@ class LLMClient:
             bucket = _TOKEN_BUCKETS[host] = _TokenBucket(capacity)
         wait = bucket.reserve(_estimate_tokens(messages, max_tokens))
         if wait > 0:
+            _note_throttle_wait(wait)
             _log.info("Pacing LLM call to %s: waiting %.1fs for its token budget", host, wait)
-            await asyncio.sleep(wait)
+            # Bracket the sleep so the union of overlapping waits can be
+            # measured. `finally`, because a cancelled task must not leave a
+            # phantom waiter holding the interval open forever.
+            throttled_run = begin_throttle_wait()
+            try:
+                await asyncio.sleep(wait)
+            finally:
+                end_throttle_wait(throttled_run)
 
     async def _complete_json_schema(
         self,

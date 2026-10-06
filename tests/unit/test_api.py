@@ -1089,3 +1089,205 @@ def test_insight_payload_without_a_graph_reports_an_empty_risk_set():
     assert insight.architecture_graph is None
 
     assert _dump_insight(insight, None)["vision_only_nodes"] == []
+
+
+# --- Provider throttle + stage timing visibility (Phase 0) -----------------
+#
+# A cold run can spend minutes asleep in the LLM client's token bucket. Without
+# these fields the UI cannot tell that wait from a hang, and the operator has
+# no way to learn where a run's wall clock actually went.
+
+
+def test_health_reports_throttle_wait_separately_from_degraded():
+    """Throttling must be reported as its own signal.
+
+    ``llm_wait_s`` and ``llm_degraded`` answer different questions: one says
+    "slow", the other says "broken". A minute-level token-budget wait is
+    transient and the run is healthy, so folding them together would report a
+    working run as a failed one.
+    """
+    from research_agent.llm.client import _note_throttle_wait, reset_token_bucket_stats
+
+    reset_token_bucket_stats()
+    app = create_app()
+    with TestClient(app) as client:
+        body = client.get("/health").json()
+        assert body["llm_wait_s"] == 0.0
+        assert body["llm_wait_calls"] == 0
+        assert body["llm_degraded"] is False
+
+        _note_throttle_wait(47.5)
+        body = client.get("/health").json()
+        assert body["llm_wait_s"] == pytest.approx(47.5)
+        assert body["llm_wait_calls"] == 1
+        # The wait is visible; the run is still not degraded.
+        assert body["llm_degraded"] is False
+    reset_token_bucket_stats()
+
+
+def test_job_status_exposes_llm_wait_s():
+    from research_agent.llm.client import _note_throttle_wait, reset_token_bucket_stats
+    from research_agent.storage.db import reset_current_run_id, set_current_run_id
+
+    reset_token_bucket_stats()
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.build_graph",
+            return_value=_FakeGraph(events=_completed_events()),
+        ),
+        TestClient(app) as client,
+    ):
+        research_id = client.post("/research", json={"topic": "RAG"}).json()["research_id"]
+        _wait_for(client, research_id)
+
+        # Attribute a wait to this run the way a real throttle inside the graph
+        # would, then read it back off the status endpoint.
+        token = set_current_run_id(research_id)
+        try:
+            _note_throttle_wait(12.0)
+        finally:
+            reset_current_run_id(token)
+
+        body = client.get(f"/research/{research_id}").json()
+        assert body["llm_wait_s"] == pytest.approx(12.0)
+        # A throttle must never masquerade as a degraded run.
+        assert body["run_metadata"].get("llm_degraded") is not True
+    reset_token_bucket_stats()
+
+
+def test_job_status_reports_zero_wait_before_any_throttle():
+    """A run that never throttled must report 0.0 rather than omit the field,
+    so the UI can render the state unconditionally."""
+    app = create_app()
+    with (
+        patch(
+            "research_agent.api.app.build_graph",
+            return_value=_FakeGraph(events=_completed_events()),
+        ),
+        TestClient(app) as client,
+    ):
+        research_id = client.post("/research", json={"topic": "RAG"}).json()["research_id"]
+        _wait_for(client, research_id)
+        body = client.get(f"/research/{research_id}").json()
+        assert "llm_wait_s" in body
+        assert body["llm_wait_s"] == pytest.approx(0.0)
+
+
+def test_probe_timing_is_merged_into_run_metadata():
+    """The exact-match probe runs before the run id exists, so it is measured
+    separately and folded in afterwards. It must land in stage_ms rather than
+    being dropped, or the slowest part of submission stays invisible."""
+    from research_agent.api.app import _merge_probe_timing
+
+    meta = {"stage_ms": {"expand": 120}, "stage_count": {"expand": 1}}
+    _merge_probe_timing(meta, 800.0)
+
+    assert meta["stage_ms"]["probe"] == 800
+    assert meta["stage_ms"]["expand"] == 120  # unrelated stages preserved
+    assert meta["stage_count"]["probe"] == 1
+
+
+def test_probe_timing_merge_is_additive_and_optional():
+    from research_agent.api.app import _merge_probe_timing
+
+    meta: dict = {}
+    _merge_probe_timing(meta, None)
+    assert meta == {}, "a run with no probe (field mode) must gain no fake probe time"
+
+    _merge_probe_timing(meta, 100.0)
+    _merge_probe_timing(meta, 50.0)
+    assert meta["stage_ms"]["probe"] == 150
+
+
+async def test_landscape_node_attaches_timings_to_run_metadata():
+    """The timings must reach run_metadata, which is what the API serves."""
+    from research_agent.storage.db import reset_current_run_id, set_current_run_id
+    from research_agent.utils import timing
+    from research_agent.workflows.nodes import landscape_node
+
+    timing.reset()
+    token = set_current_run_id("run-timing-test")
+    try:
+        timing.record("pdf_parse", 2.0)
+        timing.record_paper("extract", "p1", 30.0)
+        state = {
+            "topic": "RAG",
+            "run_id": "run-timing-test",
+            "paper_insights": [
+                PaperInsight(
+                    paper_id="p1",
+                    title="Paper One",
+                    year=2023,
+                    problem="p",
+                    research_question="q",
+                    key_idea="k",
+                    method="m",
+                    architecture="a",
+                )
+            ],
+            "selected_papers": [],
+            "run_metadata": {},
+        }
+        out = await landscape_node(state)
+    finally:
+        reset_current_run_id(token)
+        timing.reset()
+
+    meta = out["run_metadata"]
+    assert meta["stage_ms"]["pdf_parse"] == 2000
+    assert meta["stage_ms_by_paper"]["extract"]["p1"] == 30000
+    assert "token_bucket_wait_ms" in meta
+
+
+def test_failed_run_still_reports_stage_timings():
+    """A run that dies mid-pipeline must still show where its time went.
+
+    This is the case that matters most: the failure handler runs outside the
+    graph's ``_bound_to_run``, so nothing binds the run id for it. It has to
+    name the run explicitly or it reads the UNATTRIBUTED bucket and reports
+    nothing at all, which is exactly when someone needs the numbers.
+    """
+    from research_agent.storage.db import reset_current_run_id, set_current_run_id
+    from research_agent.utils import timing
+
+    class ExplodingGraph:
+        async def astream(self, state):
+            token = set_current_run_id(state["run_id"])
+            try:
+                timing.record("expand", 1.5)
+                timing.record("arxiv_backoff_wait", 61.0)
+                timing.record_paper("extract", "p1", 30.0)
+                timing.record_paper("extract", "p2", 12.5)
+            finally:
+                reset_current_run_id(token)
+            raise RuntimeError("kaboom")
+            yield  # makes this an async generator, like the compiled LangGraph
+
+    timing.reset()
+    app = create_app()
+    with (
+        patch("research_agent.api.app.build_graph", return_value=ExplodingGraph()),
+        TestClient(app) as client,
+    ):
+        research_id = client.post("/research", json={"topic": "RAG"}).json()["research_id"]
+        body = None
+        for _ in range(80):
+            body = client.get(f"/research/{research_id}").json()
+            if body["status"] in ("completed", "failed"):
+                break
+
+    assert body["status"] == "failed"
+    assert body["error"] == "kaboom"
+    meta = body["run_metadata"]
+    # Recorded before the crash, and attributed to the run that crashed.
+    assert meta["stage_ms"]["arxiv_backoff_wait"] == 61000
+    assert meta["stage_ms"]["expand"] == 1500
+    # Cumulative plus per-paper, so "2 papers, one slow" is distinguishable.
+    assert meta["stage_ms"]["extract"] == 42500
+    assert meta["stage_count"]["extract"] == 2
+    assert meta["stage_ms_by_paper"]["extract"] == {"p1": 30000, "p2": 12500}
+    assert "token_bucket_wait_ms" in meta
+    # Nothing leaked into the unattributed bucket, so the flag is absent.
+    # (It only appears when an unattributed timing actually exists.)
+    assert "timing_unattributed" not in timing.snapshot()
