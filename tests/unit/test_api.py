@@ -94,6 +94,21 @@ def _wait_for(client: TestClient, research_id: str, timeout: float = 10.0) -> di
     raise AssertionError("job did not complete in time")
 
 
+class _AdvancingClock:
+    """Deterministic time.monotonic for union-wait tests (same trick as
+    test_timing.py): swap llm_client's `time` module and advance it between
+    begin/end_throttle_wait to get an exact union interval."""
+
+    def __init__(self, start: float = 1000.0):
+        self._now = start
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+
 def _insights_events() -> list:
     insight_1 = PaperInsight(
         paper_id="1",
@@ -1098,7 +1113,7 @@ def test_insight_payload_without_a_graph_reports_an_empty_risk_set():
 # no way to learn where a run's wall clock actually went.
 
 
-def test_health_reports_throttle_wait_separately_from_degraded():
+def test_health_reports_throttle_wait_separately_from_degraded(monkeypatch):
     """Throttling must be reported as its own signal.
 
     ``llm_wait_s`` and ``llm_degraded`` answer different questions: one says
@@ -1106,9 +1121,12 @@ def test_health_reports_throttle_wait_separately_from_degraded():
     transient and the run is healthy, so folding them together would report a
     working run as a failed one.
     """
+    from research_agent.llm import client as llm_client
     from research_agent.llm.client import _note_throttle_wait, reset_token_bucket_stats
 
     reset_token_bucket_stats()
+    clock = _AdvancingClock()
+    monkeypatch.setattr(llm_client, "time", clock)
     app = create_app()
     with TestClient(app) as client:
         body = client.get("/health").json()
@@ -1116,7 +1134,12 @@ def test_health_reports_throttle_wait_separately_from_degraded():
         assert body["llm_wait_calls"] == 0
         assert body["llm_degraded"] is False
 
+        # A real throttle increments the paced-call counter AND opens a union
+        # wait interval; llm_wait_s reads the union (wall-clock-shaped).
         _note_throttle_wait(47.5)
+        handle = llm_client.begin_throttle_wait()
+        clock.advance(47.5)
+        llm_client.end_throttle_wait(handle)
         body = client.get("/health").json()
         assert body["llm_wait_s"] == pytest.approx(47.5)
         assert body["llm_wait_calls"] == 1
@@ -1125,11 +1148,14 @@ def test_health_reports_throttle_wait_separately_from_degraded():
     reset_token_bucket_stats()
 
 
-def test_job_status_exposes_llm_wait_s():
+def test_job_status_exposes_llm_wait_s(monkeypatch):
+    from research_agent.llm import client as llm_client
     from research_agent.llm.client import _note_throttle_wait, reset_token_bucket_stats
     from research_agent.storage.db import reset_current_run_id, set_current_run_id
 
     reset_token_bucket_stats()
+    clock = _AdvancingClock()
+    monkeypatch.setattr(llm_client, "time", clock)
     app = create_app()
     with (
         patch(
@@ -1141,11 +1167,14 @@ def test_job_status_exposes_llm_wait_s():
         research_id = client.post("/research", json={"topic": "RAG"}).json()["research_id"]
         _wait_for(client, research_id)
 
-        # Attribute a wait to this run the way a real throttle inside the graph
-        # would, then read it back off the status endpoint.
+        # Attribute a throttle to this run the way a real one inside the graph
+        # would: the paced-call counter plus a union interval under this run id.
         token = set_current_run_id(research_id)
         try:
             _note_throttle_wait(12.0)
+            handle = llm_client.begin_throttle_wait()
+            clock.advance(12.0)
+            llm_client.end_throttle_wait(handle)
         finally:
             reset_current_run_id(token)
 

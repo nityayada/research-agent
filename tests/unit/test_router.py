@@ -1,6 +1,7 @@
 """Unit tests for the LLM router (provider chain + failure taxonomy)."""
 
 import time
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -332,7 +333,7 @@ async def test_complete_json_logs_per_request_observability(monkeypatch):
 
     async def fake_log_call(
         status, stage, paper_id, provider, model, latency_ms, attempts,
-        category=None, input_chars=None, output_chars=None,
+        category=None, input_chars=None, output_chars=None, bucket_wait_ms=None,
     ):
         calls.append(
             {
@@ -346,6 +347,7 @@ async def test_complete_json_logs_per_request_observability(monkeypatch):
                 "failure_category": category,
                 "input_chars": input_chars,
                 "output_chars": output_chars,
+                "bucket_wait_ms": bucket_wait_ms,
             }
         )
 
@@ -366,6 +368,7 @@ async def test_complete_json_logs_per_request_observability(monkeypatch):
     assert log["latency_ms"] is not None and log["latency_ms"] >= 0
     assert log["input_chars"] == 2  # "hi"
     assert log["output_chars"] is not None and log["output_chars"] > 0
+    assert log["bucket_wait_ms"] == 0  # unthrottled client reports no wait
     assert prov["model"] == "m1"
 
 
@@ -377,7 +380,7 @@ async def test_complete_json_logs_failed_per_model(monkeypatch):
 
     async def fake_log_call(
         status, stage, paper_id, provider, model, latency_ms, attempts,
-        category=None, input_chars=None, output_chars=None,
+        category=None, input_chars=None, output_chars=None, bucket_wait_ms=None,
     ):
         calls.append(
             {
@@ -391,6 +394,7 @@ async def test_complete_json_logs_failed_per_model(monkeypatch):
                 "failure_category": category,
                 "input_chars": input_chars,
                 "output_chars": output_chars,
+                "bucket_wait_ms": bucket_wait_ms,
             }
         )
 
@@ -532,3 +536,78 @@ def test_an_unconfigured_chain_still_says_no_models_were_configured():
     attempts = router._empty_chain_attempts()
     assert attempts == []
     assert "no LLM models tried" in str(LLMAllModelsFailed(attempts))
+
+
+# --- Wait-or-spill (Phase 5) ----------------------------------------------
+# A drained primary budget is routing information, not a failure: the router
+# hands the call to the next provider without retry/cooldown and without
+# marking the primary ineligible (it stays available for the next, smaller call).
+
+@pytest.mark.asyncio
+async def test_a_spilled_call_routes_to_the_next_provider(monkeypatch):
+    """A primary that would wait past the spill threshold hands off cleanly."""
+    from research_agent.llm import router as router_mod
+    from research_agent.llm.client import BucketSpillRequired
+
+    calls: list[dict] = []
+
+    async def fake_log_call(
+        status, stage, paper_id, provider, model, latency_ms, attempts,
+        category=None, input_chars=None, output_chars=None, bucket_wait_ms=None,
+    ):
+        calls.append(
+            {"status": status, "provider": provider, "bucket_wait_ms": bucket_wait_ms}
+        )
+
+    async def spilled_json(*_a, **_k):
+        raise BucketSpillRequired(25.0, "api.groq.com")
+
+    async def ok_json(*_a, **_k):
+        return {"ok": 1}
+
+    def factory(spec, model):
+        mock = AsyncMock()
+        if spec.name == "groq":
+            mock.complete_json = spilled_json
+            mock.last_throttle_wait_ms = 25_000
+        else:
+            mock.complete_json = ok_json
+        return mock
+
+    monkeypatch.setattr(router_mod, "_log_call", fake_log_call)
+    providers = [
+        ProviderSpec("groq", "https://groq/v1", "key", ["primary"]),
+        ProviderSpec("nvidia", "https://nvidia/v1", "key2", ["fallback"]),
+    ]
+    router = LLMRouter(providers=providers, client_factory=factory)
+    result, prov = await router.complete_json([], {}, stage="extract")
+
+    assert result == {"ok": 1}
+    assert prov["provider"] == "nvidia" and prov["model"] == "fallback"
+    # The primary was NOT marked ineligible: it stays for the next call.
+    assert "primary" in [m for _s, m in router.eligible()]
+    spilled = [c for c in calls if c["status"] == "spilled"]
+    assert len(spilled) == 1
+    assert spilled[0]["provider"] == "groq"
+    assert spilled[0]["bucket_wait_ms"] == 25_000
+    assert len([c for c in calls if c["status"] == "success"]) == 1
+
+
+def test_default_client_enables_spill_only_when_a_later_provider_exists():
+    """A primary only gets spill_after_s when there is a configured target."""
+    primary = ProviderSpec("groq", "https://groq/v1", "key", ["m1"])
+
+    single = LLMRouter(providers=[primary])
+    assert single._default_client(primary, "m1").spill_after_s is None
+
+    secondary = ProviderSpec("nvidia", "https://nvidia/v1", "key2", ["m2"])
+    chain = LLMRouter(providers=[primary, secondary])
+    assert chain._default_client(primary, "m1").spill_after_s == pytest.approx(
+        settings.LLM_SPILL_WAIT_S
+    )
+    assert chain._default_client(secondary, "m2").spill_after_s is None
+
+    # A not-configured "secondary" is no spill target at all.
+    unconfigured = ProviderSpec("nvidia", "", None, [])
+    noop = LLMRouter(providers=[primary, unconfigured])
+    assert noop._default_client(primary, "m1").spill_after_s is None

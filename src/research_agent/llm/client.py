@@ -1,6 +1,7 @@
 import asyncio
 import itertools
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -303,6 +304,11 @@ def _raise_if_terminal(exc: Exception) -> None:
     """Raise immediately with the real provider reason for permanent
     rejections (retired model, bad key). This stops the retry storm: one
     dead-model failure costs 1 call, not retries x strategies per paper."""
+    # A wait-or-spill signal is routing information: it must escape the
+    # client's own retries/wrapping untouched so the router can hand the call
+    # to the next provider without retry/cooldown/ineligibility.
+    if isinstance(exc, BucketSpillRequired):
+        raise exc
     reason = _terminal_reason(exc)
     if reason is not None:
         raise LLMDegradedError(reason) from exc
@@ -507,6 +513,81 @@ _TOKEN_BUCKETS: dict[str, "_TokenBucket"] = {}
 _CHARS_PER_TOKEN = 4
 # Ceiling on a single wait, so a pathological reservation cannot hang a stage.
 _MAX_BUCKET_WAIT_S = 120.0
+# Reset-duration values arrive as "7.66s", "2m59.56s", "120ms".
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|m|s)")
+
+
+class BucketSpillRequired(Exception):
+    """Raised by ``_throttle`` when this provider's budget is drained beyond the
+    spill threshold (``LLM_SPILL_WAIT_S``) and a later provider is configured.
+
+    This is routing information, not a failure: the router hands the call to the
+    next provider without retry, backoff, or marking the model ineligible, and
+    the spilled provider's bucket is left uncharged because the call never
+    reached it.
+    """
+
+    def __init__(self, wait_s: float, host: str):
+        self.wait_s = wait_s
+        self.host = host
+        super().__init__(
+            f"provider {host} token budget drained beyond spill threshold "
+            f"(would wait {wait_s:.1f}s); routing to the next provider"
+        )
+
+
+def _header_float(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _header_seconds(value: str | None) -> float | None:
+    """Parse a rate-limit reset-duration header into seconds."""
+    if not value:
+        return None
+    total = 0.0
+    found = False
+    for num, unit in _DURATION_TOKEN_RE.findall(value):
+        found = True
+        if unit == "ms":
+            total += float(num) / 1000.0
+        elif unit == "m":
+            total += float(num) * 60.0
+        else:
+            total += float(num)
+    return total if found else None
+
+
+async def _chat_completion(raw_client: Any, kwargs: dict) -> tuple[Any, dict[str, str]]:
+    """Send one chat completion; return (parsed_response, response_headers).
+
+    Uses the SDK's raw-response accessor so a provider's rate-limit headers
+    (Groq sends them on every response) reach the caller for token-budget
+    reconciliation. Falls back to plain ``create()`` and empty headers when the
+    client does not expose ``with_raw_response`` — local proxies, and the fakes
+    used in tests.
+    """
+    # The real SDK exposes with_raw_response at the *class* level. A MagicMock
+    # (tests) auto-creates any attribute on the instance, so an instance-level
+    # hasattr would misread a fake as raw and then await a non-awaitable. The
+    # class-level check keeps fakes on the plain create() path while the real
+    # client gets header access.
+    if hasattr(type(raw_client), "with_raw_response"):
+        resp = await raw_client.with_raw_response.create(**kwargs)
+        parsed = resp.parse() if hasattr(resp, "parse") else resp
+        headers: dict[str, str] = {}
+        try:
+            for k, v in (resp.headers or {}).items():
+                headers[str(k).lower()] = str(v)
+        except Exception:  # noqa: BLE001 — header drift must not fail a call
+            headers = {}
+        return parsed, headers
+    parsed = await raw_client.create(**kwargs)
+    return parsed, {}
 
 
 class _TokenBucket:
@@ -516,6 +597,10 @@ class _TokenBucket:
         self.capacity = capacity
         self.available = float(capacity)
         self.updated = time.monotonic()
+        # Refill rate per second. Starts as the naive capacity/60 constant and
+        # is re-anchored to the provider's own headers by reconcile() when they
+        # are present.
+        self.rate_per_s = capacity / 60.0
 
     def reserve(self, tokens: float) -> float:
         """Take `tokens` from the budget, returning seconds to wait first."""
@@ -524,17 +609,62 @@ class _TokenBucket:
         if need <= 0:
             self.available -= tokens
             return 0.0
-        wait = min(need / (self.capacity / 60.0), _MAX_BUCKET_WAIT_S)
+        wait = min(need / self.rate_per_s, _MAX_BUCKET_WAIT_S)
         # Charge the tokens either way: waiting for a reset window still costs
         # this call a slot, so callers cannot escape pacing by asking twice.
         self.available = max(0.0, self.available - tokens)
         self.updated = time.monotonic()
         return wait
 
+    def wait_for(self, tokens: float) -> float:
+        """How long ``reserve()`` would park this call, WITHOUT charging.
+
+        Enables wait-or-spill: a call that would wait longer than the spill
+        threshold is routed to another provider, which never sees the request,
+        so this provider's budget must not be debited. Only ``reserve()``
+        mutates the bucket; ``wait_for()`` only reads (after refill).
+        """
+        self.refill()
+        need = tokens - self.available
+        if need <= 0:
+            return 0.0
+        return min(need / self.rate_per_s, _MAX_BUCKET_WAIT_S)
+
+    def reconcile(
+        self,
+        remaining: float | None,
+        reset_s: float | None,
+        limit: int | None,
+    ) -> None:
+        """Re-anchor the bucket to the provider's authoritative budget headers.
+
+        The static estimate over-books badly: an extraction reserves
+        chars/4 + max_tokens (~12k tokens) against an 8k/minute budget, so after
+        one call the bucket believes it is drained and keeps pacing ~30s even
+        once the window has long refilled. Providers like Groq report the *real*
+        remaining tokens, seconds-until-reset, and TPM limit on every response;
+        this snapshot replaces the phantom deficit with the server's own
+        accounting. Absent headers (non-Groq providers) leave the bucket alone.
+        """
+        now = time.monotonic()
+        if limit is not None and limit > 0:
+            self.capacity = max(1, int(limit))
+        if remaining is not None:
+            remaining = max(0.0, float(remaining))
+            if remaining <= self.capacity:
+                self.available = remaining
+                self.updated = now
+        if reset_s is not None and reset_s > 0 and remaining is not None:
+            # Linear refill over the reset window: the provider refills the
+            # gap between what's left and the limit during `reset_s` seconds.
+            rate = (self.capacity - min(remaining, self.capacity)) / reset_s
+            if rate >= 0.0:
+                self.rate_per_s = rate
+
     def refill(self) -> None:
         now = time.monotonic()
         self.available = min(
-            self.capacity, self.available + (now - self.updated) * (self.capacity / 60.0)
+            self.capacity, self.available + (now - self.updated) * self.rate_per_s
         )
         self.updated = now
 
@@ -556,6 +686,7 @@ class LLMClient:
         base_url: str | None = None,
         api_key: str | None = None,
         reasoning_effort: str | None = None,
+        spill_after_s: float | None = None,
     ):
         self.model = model or settings.LLM_MODEL
         self.base_url = base_url or settings.LLM_BASE_URL or "https://api.openai.com/v1"
@@ -577,6 +708,26 @@ class LLMClient:
         # id — other providers 400 on unknown params.
         effort = reasoning_effort or settings.LLM_REASONING_EFFORT or ""
         self.reasoning_effort = effort.strip() or None
+        # Wait-or-spill: when set, a call that would wait past this many
+        # seconds in the token bucket raises BucketSpillRequired instead, so
+        # the router can hand it to a later-configured provider. Only set when
+        # a spill target actually exists.
+        self.spill_after_s = spill_after_s
+        # Per-call throttle attribution: the actual (or avoided, for a spill)
+        # wait in ms from the last _throttle, read by the router into
+        # llm_call_log.bucket_wait_ms.
+        self.last_throttle_wait_ms = 0
+
+    def _reconcile_bucket(self, headers: dict[str, str]) -> None:
+        """Feed the provider's rate-limit headers back into this host's bucket."""
+        bucket = _TOKEN_BUCKETS.get(urlparse(self.base_url).netloc)
+        if bucket is None:
+            return
+        bucket.reconcile(
+            _header_float(headers.get("x-ratelimit-remaining-tokens")),
+            _header_seconds(headers.get("x-ratelimit-reset-tokens")),
+            _header_float(headers.get("x-ratelimit-limit-tokens")),
+        )
 
     def _extra_body(self) -> dict[str, Any] | None:
         """Provider-specific request extras, merged into a single body.
@@ -683,7 +834,13 @@ class LLMClient:
         No-op for providers without a measured free-tier ceiling: the point is to
         stop the extraction pool from stampeding a limit it cannot recover from
         quickly, not to slow down providers that do not need it.
+
+        When ``spill_after_s`` is set and the wait would exceed it, raises
+        :class:`BucketSpillRequired` instead of sleeping so the router can hand
+        the call to a later provider — a drained primary budget should not park
+        a run for minutes at a time when a fallback key exists.
         """
+        self.last_throttle_wait_ms = 0
         host = urlparse(self.base_url).netloc
         capacity = _TPM_BY_HOST.get(host)
         if not capacity:
@@ -691,18 +848,28 @@ class LLMClient:
         bucket = _TOKEN_BUCKETS.get(host)
         if bucket is None:
             bucket = _TOKEN_BUCKETS[host] = _TokenBucket(capacity)
-        wait = bucket.reserve(_estimate_tokens(messages, max_tokens))
-        if wait > 0:
-            _note_throttle_wait(wait)
-            _log.info("Pacing LLM call to %s: waiting %.1fs for its token budget", host, wait)
-            # Bracket the sleep so the union of overlapping waits can be
-            # measured. `finally`, because a cancelled task must not leave a
-            # phantom waiter holding the interval open forever.
-            throttled_run = begin_throttle_wait()
-            try:
-                await asyncio.sleep(wait)
-            finally:
-                end_throttle_wait(throttled_run)
+        tokens = _estimate_tokens(messages, max_tokens)
+        wait = bucket.wait_for(tokens)
+        if wait <= 0:
+            return
+        if self.spill_after_s is not None and wait > self.spill_after_s:
+            # Route the call elsewhere instead of parking it here. Not charged:
+            # this provider never sees the request, and reconcile() re-anchors
+            # the bucket against the server's headers anyway.
+            self.last_throttle_wait_ms = int(wait * 1000)
+            raise BucketSpillRequired(wait, host)
+        bucket.reserve(tokens)
+        self.last_throttle_wait_ms = int(wait * 1000)
+        _note_throttle_wait(wait)
+        _log.info("Pacing LLM call to %s: waiting %.1fs for its token budget", host, wait)
+        # Bracket the sleep so the union of overlapping waits can be
+        # measured. `finally`, because a cancelled task must not leave a
+        # phantom waiter holding the interval open forever.
+        throttled_run = begin_throttle_wait()
+        try:
+            await asyncio.sleep(wait)
+        finally:
+            end_throttle_wait(throttled_run)
 
     async def _complete_json_schema(
         self,
@@ -714,19 +881,23 @@ class LLMClient:
         import json
         await self._throttle(messages, max_tokens)
 
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[m for m in messages],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {"name": "response", "schema": response_schema},
+        parsed, headers = await _chat_completion(
+            self.client.chat.completions,
+            {
+                "model": self.model,
+                "messages": [m for m in messages],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "response", "schema": response_schema},
+                },
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "timeout": self.REQUEST_TIMEOUT,
+                "extra_body": self._extra_body(),
             },
-            max_tokens=max_tokens,
-            temperature=temperature,
-            timeout=self.REQUEST_TIMEOUT,
-            extra_body=self._extra_body(),
         )
-        content = response.choices[0].message.content
+        self._reconcile_bucket(headers)
+        content = parsed.choices[0].message.content
         if content is None:
             raise ValueError("LLM returned empty content")
         return json.loads(content)
@@ -740,16 +911,20 @@ class LLMClient:
         import json
         await self._throttle(messages, max_tokens)
 
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[m for m in messages],
-            response_format={"type": "json_object"},
-            max_tokens=max_tokens,
-            temperature=temperature,
-            timeout=self.REQUEST_TIMEOUT,
-            extra_body=self._extra_body(),
+        parsed, headers = await _chat_completion(
+            self.client.chat.completions,
+            {
+                "model": self.model,
+                "messages": [m for m in messages],
+                "response_format": {"type": "json_object"},
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "timeout": self.REQUEST_TIMEOUT,
+                "extra_body": self._extra_body(),
+            },
         )
-        content = response.choices[0].message.content
+        self._reconcile_bucket(headers)
+        content = parsed.choices[0].message.content
         if content is None:
             raise ValueError("LLM returned empty content")
         return json.loads(content)
@@ -762,15 +937,19 @@ class LLMClient:
     ) -> dict[str, Any]:
         await self._throttle(messages, max_tokens)
 
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[m for m in messages],
-            max_tokens=max_tokens,
-            temperature=temperature,
-            timeout=self.REQUEST_TIMEOUT,
-            extra_body=self._extra_body(),
+        parsed, headers = await _chat_completion(
+            self.client.chat.completions,
+            {
+                "model": self.model,
+                "messages": [m for m in messages],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "timeout": self.REQUEST_TIMEOUT,
+                "extra_body": self._extra_body(),
+            },
         )
-        content = response.choices[0].message.content or ""
+        self._reconcile_bucket(headers)
+        content = parsed.choices[0].message.content or ""
         return _extract_json_payload(content)
 
     async def complete_text(

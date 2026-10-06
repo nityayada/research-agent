@@ -24,9 +24,9 @@ from research_agent.llm.client import (
     last_llm_error,
     reset_llm_availability,
     token_bucket_throttled_for_run,
+    token_bucket_throttled_total,
     token_bucket_wait_calls,
     token_bucket_wait_for_run,
-    token_bucket_wait_total,
 )
 from research_agent.llm.router import reset_router
 from research_agent.storage import db as store
@@ -512,8 +512,11 @@ def create_app() -> FastAPI:
             run_mode=job.get("run_mode"),
             profile=job.get("profile"),
             exact_match=job.get("exact_match"),
-            # Falls back to the process total when the job predates the counter.
-            llm_wait_s=round(token_bucket_wait_for_run(job["research_id"]), 1),
+            # Union (wall-clock-shaped) wait for this run: with intra-node
+            # concurrency the summed figure exceeds the run's own duration and
+            # reads as degradation. 0.0 for an unknown job, never the process
+            # total — a caller polling a specific job wants that job's number.
+            llm_wait_s=round(token_bucket_throttled_for_run(job["research_id"]), 1),
         )
 
     @app.get("/research/{research_id}/landscape")
@@ -566,8 +569,10 @@ def create_app() -> FastAPI:
             "llm_health": cached,
             # Throttle visibility. Kept apart from llm_degraded because a
             # minute-level token-budget wait is transient: the window resets on
-            # its own and the run is healthy. These three say "slow", not "broken".
-            "llm_wait_s": round(token_bucket_wait_total(), 1),
+            # its own and the run is healthy. These say "slow", not "broken".
+            # llm_wait_s is the *union* of wait intervals (wall-clock-shaped);
+            # the summed total stays in run_metadata for budget accounting.
+            "llm_wait_s": round(token_bucket_throttled_total(), 1),
             "llm_wait_calls": token_bucket_wait_calls(),
         }
 

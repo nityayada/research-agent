@@ -160,6 +160,11 @@ class Settings(BaseSettings):
     # Reuse stored analysis/classification results across runs when the cache
     # key matches (paper content hash + prompt + schema + model/provider).
     LLM_CACHE_ENABLED: bool = True
+    # Wait-or-spill: when a primary-provider call would wait longer than this
+    # many seconds in the token bucket, spill it to a later-configured provider
+    # (a spent key is only fixed by a different key). Only active when a spill
+    # target actually exists; the last provider still waits.
+    LLM_SPILL_WAIT_S: float = 15.0
 
     # Embeddings
     EMBED_MODEL: str = "all-MiniLM-L6-v2"

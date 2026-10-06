@@ -9,6 +9,7 @@ from openai import BadRequestError, RateLimitError
 from research_agent.llm.client import (
     _MAX_BUCKET_WAIT_S,
     _TOKEN_BUCKETS,
+    BucketSpillRequired,
     LLMClient,
     LLMDegradedError,
     _estimate_tokens,
@@ -29,6 +30,29 @@ def _response(content: str | None) -> MagicMock:
     response = MagicMock()
     response.choices = [choice]
     return response
+
+
+class _RawResponse:
+    def __init__(self, parsed, headers: dict):
+        self._parsed = parsed
+        self.headers = headers
+
+    def parse(self):
+        return self._parsed
+
+
+def _completions_with_raw(parsed, headers: dict):
+    """A fake chat.completions whose *type* exposes with_raw_response (like the
+    real SDK), so _chat_completion uses the raw path and reconciles headers."""
+
+    class _Raw:
+        async def create(self, **kwargs):
+            return _RawResponse(parsed, headers)
+
+    class _Completions:
+        with_raw_response = _Raw()
+
+    return _Completions()
 
 
 def _client_with(side_effects: list) -> LLMClient:
@@ -607,3 +631,162 @@ async def test_throttle_paces_calls_against_groqs_ceiling(monkeypatch):
 def test_estimate_tokens_covers_prompt_and_completion():
     approx = _estimate_tokens([{"role": "user", "content": "x" * 400}], 200)
     assert approx == pytest.approx(300, abs=2)
+
+
+# --- Header-based bucket reconciliation (Phase 5) ------------------------
+# The static estimate over-books (one extraction reserves ~12k tokens against an
+# 8k/minute budget), so after one call the bucket believes it is drained and
+# keeps pacing long after the window refilled. Groq sends the *real* remaining
+# tokens / seconds-until-reset / TPM limit on every response, so the bucket
+# re-anchors to that snapshot after each call.
+
+def test_header_seconds_parses_groq_duration_values():
+    from research_agent.llm.client import _header_seconds
+
+    assert _header_seconds("7.66s") == pytest.approx(7.66)
+    assert _header_seconds("2m59.56s") == pytest.approx(179.56)
+    assert _header_seconds("120ms") == pytest.approx(0.12)
+    assert _header_seconds(None) is None
+    assert _header_seconds("") is None
+
+
+def test_token_bucket_reconciles_to_the_servers_real_budget():
+    bucket = _TokenBucket(capacity=8_000)
+    bucket.reserve(8_000)  # the static model thinks it is drained
+    bucket.reconcile(remaining=2_000, reset_s=30.0, limit=8_000)
+
+    assert bucket.available == pytest.approx(2_000)
+    # Refill rate derives from the snapshot: (8000-2000)/30 = 200 tokens/s,
+    # not the naive 133/s, and a 6k call needs 4k more: 20s, not 30s.
+    assert bucket.rate_per_s == pytest.approx(200.0)
+    assert bucket.wait_for(6_000) == pytest.approx(20.0)
+
+
+def test_token_bucket_reconcile_accepts_the_headers_real_capacity():
+    bucket = _TokenBucket(capacity=8_000)
+    bucket.reconcile(remaining=19_000, reset_s=60.0, limit=20_000)
+    assert bucket.capacity == 20_000
+    assert bucket.available == pytest.approx(19_000)
+
+
+def test_token_bucket_reconcile_without_headers_is_a_noop():
+    bucket = _TokenBucket(capacity=8_000)
+    bucket.reconcile(remaining=None, reset_s=None, limit=None)
+    assert bucket.capacity == 8_000
+    assert bucket.available == pytest.approx(8_000)
+
+
+def test_token_bucket_refills_at_the_reconciled_rate():
+    bucket = _TokenBucket(capacity=8_000)
+    bucket.reconcile(remaining=2_000, reset_s=30.0, limit=8_000)
+    bucket.updated -= 10.0  # 10s at the reconciled 200/s = 2,000 more tokens
+    bucket.refill()
+    assert bucket.available == pytest.approx(4_000)
+
+
+# --- Wait-or-spill (Phase 5) ----------------------------------------------
+# A drained primary budget should not park a run for minutes when a fallback
+# provider exists: past LLM_SPILL_WAIT_S the call routes elsewhere instead of
+# sleeping, and the abandoned reservation is NOT charged (that provider never
+# sees the request).
+
+@pytest.mark.asyncio
+async def test_throttle_raises_spill_above_threshold_without_charging(monkeypatch):
+    from research_agent.llm import client as llm_client
+
+    monkeypatch.setattr(llm_client, "_TPM_BY_HOST", {"api.groq.com": 8_000})
+    llm_client._TOKEN_BUCKETS.clear()
+    bucket = llm_client._TOKEN_BUCKETS["api.groq.com"] = _TokenBucket(8_000)
+    bucket.reserve(2_000)  # a real-ish drain; only ~6k left
+    before = bucket.available
+
+    client = LLMClient(
+        model="test-model",
+        base_url="https://api.groq.com/openai/v1",
+        spill_after_s=15.0,
+    )
+    big = [{"role": "user", "content": "x" * 16_000}]
+    with pytest.raises(BucketSpillRequired) as exc:
+        await client._throttle(big, 8192)
+
+    assert exc.value.wait_s > 15.0
+    # The spilled call never reached this provider: its budget is not debited
+    # (refill may add a few tokens, but a charged ~12k reservation would floor
+    # it at 0).
+    assert bucket.available >= before
+    # The wait is still attributed to the call for observability.
+    assert client.last_throttle_wait_ms == int(exc.value.wait_s * 1000)
+
+
+@pytest.mark.asyncio
+async def test_throttle_waits_rather_than_spilling_when_short(monkeypatch):
+    from research_agent.llm import client as llm_client
+
+    monkeypatch.setattr(llm_client, "_TPM_BY_HOST", {"api.groq.com": 8_000})
+    llm_client._TOKEN_BUCKETS.clear()
+    bucket = llm_client._TOKEN_BUCKETS["api.groq.com"] = _TokenBucket(8_000)
+    bucket.reserve(8_000)  # drained; a 1k call waits ~7.5s at 133/s
+
+    client = LLMClient(
+        model="test-model",
+        base_url="https://api.groq.com/openai/v1",
+        spill_after_s=15.0,
+    )
+    small = [{"role": "user", "content": "x" * 4_000}]
+    with patch("asyncio.sleep", new=AsyncMock()) as slept:
+        await client._throttle(small, 0)
+    assert slept.await_count == 1, "an under-threshold wait must still sleep"
+    assert 0 < client.last_throttle_wait_ms < 15_000
+
+
+@pytest.mark.asyncio
+async def test_spill_propagates_out_of_the_client_unwrapped(monkeypatch):
+    """A drained bucket must never be wrapped as "LLM call failed after N
+    attempts": the router relies on seeing BucketSpillRequired itself so it can
+    route to the next provider without marking the primary ineligible."""
+    from research_agent.llm import client as llm_client
+
+    monkeypatch.setattr(llm_client, "_TPM_BY_HOST", {"api.groq.com": 8_000})
+    llm_client._TOKEN_BUCKETS.clear()
+    bucket = llm_client._TOKEN_BUCKETS["api.groq.com"] = _TokenBucket(8_000)
+    bucket.reserve(8_000)  # drained: any real call waits far past the threshold
+
+    client = LLMClient(
+        model="test-model",
+        base_url="https://api.groq.com/openai/v1",
+        spill_after_s=15.0,
+    )
+    with pytest.raises(BucketSpillRequired) as exc:
+        await client.complete_json(
+            [{"role": "user", "content": "x" * 16_000}], {"type": "object"}
+        )
+    assert exc.value.wait_s > 15.0
+    assert "LLM call failed after" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_completion_reconciles_bucket_from_response_headers(monkeypatch):
+    from research_agent.llm import client as llm_client
+
+    monkeypatch.setattr(llm_client, "_TPM_BY_HOST", {"api.groq.com": 8_000})
+    llm_client._TOKEN_BUCKETS.clear()
+    client = LLMClient(model="test-model", base_url="https://api.groq.com/openai/v1")
+    client.client = MagicMock()
+    # A fake whose type exposes with_raw_response like the real SDK does, so
+    # _chat_completion takes the raw path and reconciles from the headers.
+    client.client.chat.completions = _completions_with_raw(
+        _response('{"a": 1}'),
+        {
+            "x-ratelimit-remaining-tokens": "5000",
+            "x-ratelimit-reset-tokens": "60s",
+            "x-ratelimit-limit-tokens": "8000",
+        },
+    )
+
+    result = await client._complete_json_schema(
+        [{"role": "user", "content": "hi"}], {"type": "object"}, 100, 0.3
+    )
+    assert result == {"a": 1}
+    bucket = llm_client._TOKEN_BUCKETS["api.groq.com"]
+    assert bucket.available == pytest.approx(5_000)
+    assert bucket.rate_per_s == pytest.approx((8_000 - 5_000) / 60.0)

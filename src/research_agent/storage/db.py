@@ -280,6 +280,9 @@ class LLMCallLogModel(Base):
     latency_ms = Column(Integer, nullable=True)
     input_chars = Column(Integer, nullable=True)
     output_chars = Column(Integer, nullable=True)
+    # ms this call actually waited in the token bucket (0 when not paced).
+    # Lets /llm-calls answer "which call blocked the run longest".
+    bucket_wait_ms = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -379,6 +382,7 @@ def _migrate_additive_columns(engine) -> None:
             "input_chars": "INTEGER",
             "output_chars": "INTEGER",
             "run_id": "TEXT",
+            "bucket_wait_ms": "INTEGER",
         },
         "runs": {
             "run_mode": "TEXT",
@@ -880,6 +884,7 @@ def log_llm_call(
     input_chars: int | None = None,
     output_chars: int | None = None,
     run_id: str | None = None,
+    bucket_wait_ms: int | None = None,
 ) -> None:
     """Append one LLM-call observability row (paper, stage, model, outcome)."""
     session.add(
@@ -895,6 +900,7 @@ def log_llm_call(
             latency_ms=latency_ms,
             input_chars=input_chars,
             output_chars=output_chars,
+            bucket_wait_ms=bucket_wait_ms,
         )
     )
     session.flush()
@@ -918,6 +924,7 @@ def record_llm_call(
     input_chars: int | None = None,
     output_chars: int | None = None,
     run_id: str | None = None,
+    bucket_wait_ms: int | None = None,
 ) -> None:
     """Log an LLM call from anywhere without a caller-owned session.
 
@@ -940,6 +947,7 @@ def record_llm_call(
                 input_chars=input_chars,
                 output_chars=output_chars,
                 run_id=run_id,
+                bucket_wait_ms=bucket_wait_ms,
             )
     except Exception as exc:  # noqa: BLE001
         _log.debug("fell back to no-op: llm_call_log write failed: %s", exc)
@@ -968,6 +976,7 @@ def list_llm_calls(limit: int = 100) -> list[dict]:
                     "latency_ms": row.latency_ms,
                     "input_chars": row.input_chars,
                     "output_chars": row.output_chars,
+                    "bucket_wait_ms": row.bucket_wait_ms,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                 }
                 for row in rows

@@ -228,6 +228,58 @@ def test_ensure_indexes_tolerates_a_missing_table(tmp_db):
     store._ensure_indexes(tmp_db)
 
 
+def test_llm_call_log_round_trips_bucket_wait_ms(tmp_db):
+    """Per-call throttle attribution survives persist + list, so /llm-calls can
+    answer "which call blocked the run longest"."""
+    store.record_llm_call(
+        stage="extract",
+        status="success",
+        paper_id="p1",
+        model="openai/gpt-oss-120b",
+        bucket_wait_ms=7_500,
+    )
+    store.record_llm_call(stage="health", status="success")
+    rows = store.list_llm_calls()
+    assert rows[0]["stage"] == "health"
+    assert rows[0]["bucket_wait_ms"] is None
+    extract_row = next(r for r in rows if r["stage"] == "extract")
+    assert extract_row["bucket_wait_ms"] == 7_500
+
+
+def test_migration_adds_bucket_wait_ms_to_a_legacy_llm_call_log(tmp_db):
+    """``create_all`` never ALTERs, so a llm_call_log created before the
+    bucket_wait_ms column shipped would raise on every insert without the
+    additive migration."""
+    legacy = """
+        CREATE TABLE llm_call_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id VARCHAR,
+            paper_id VARCHAR,
+            stage VARCHAR NOT NULL,
+            provider VARCHAR,
+            model VARCHAR,
+            status VARCHAR NOT NULL,
+            failure_category VARCHAR,
+            attempts INTEGER,
+            latency_ms INTEGER,
+            input_chars INTEGER,
+            output_chars INTEGER,
+            created_at DATETIME
+        )
+    """
+    with tmp_db.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE llm_call_log")
+        conn.exec_driver_sql(legacy)
+
+    store.init_db()
+
+    cols = {c["name"] for c in sa_inspect(tmp_db).get_columns("llm_call_log")}
+    assert "bucket_wait_ms" in cols
+    store.record_llm_call(stage="extract", status="success", bucket_wait_ms=2_500)
+    rows = store.list_llm_calls()
+    assert rows[0]["bucket_wait_ms"] == 2_500
+
+
 # --- workflow: run id binding --------------------------------------------------
 
 

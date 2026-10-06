@@ -56,9 +56,11 @@ export interface JobStatus {
   profile?: CorpusProfile | null;
   exact_match?: ExactMatch | null;
   /**
-* Seconds this run has spent blocked on the provider's token budget.
-  *
-  * Separate from `run_metadata.llm_degraded` on purpose: a minute-level
+   * Seconds this run has spent with at least one call blocked on the provider's
+   * token budget (union of wait intervals — wall-clock-shaped, comparable to
+   * the run's own duration).
+   *
+   * Separate from `run_metadata.llm_degraded` on purpose: a minute-level
    * throttle is transient and the run is healthy, so showing it as degraded
    * would report a working run as broken. The UI shows this as "waiting on the
    * provider", not as a failure.

@@ -39,7 +39,7 @@ from openai import (
 )
 
 from research_agent.config.settings import settings
-from research_agent.llm.client import LLMClient, LLMDegradedError
+from research_agent.llm.client import BucketSpillRequired, LLMClient, LLMDegradedError
 from research_agent.models.schemas import FailureCategory
 from research_agent.storage import db as store
 
@@ -189,6 +189,16 @@ def _output_chars(result) -> int:
         return 0
 
 
+def _bucket_wait_ms(client) -> int:
+    """Per-call token-bucket wait, from the client that just ran.
+
+    ``getattr`` defaults to 0 but a MagicMock fake client auto-creates the
+    attribute as a child mock, so guard on the value actually being a number.
+    """
+    value = getattr(client, "last_throttle_wait_ms", 0)
+    return value if isinstance(value, int) else 0
+
+
 async def _log_call(
     status: str,
     stage: str,
@@ -200,6 +210,7 @@ async def _log_call(
     category: str | None = None,
     input_chars: int | None = None,
     output_chars: int | None = None,
+    bucket_wait_ms: int | None = None,
 ) -> None:
     """Persist one LLM-call observability row off the event loop. Never raises
     (a logging hiccup must not fail the LLM request it reports)."""
@@ -216,6 +227,7 @@ async def _log_call(
             latency_ms=latency_ms,
             input_chars=input_chars,
             output_chars=output_chars,
+            bucket_wait_ms=bucket_wait_ms,
         )
     except Exception:  # noqa: BLE001
         _log.debug("LLM call logging skipped (best-effort)")
@@ -272,18 +284,35 @@ class LLMRouter:
         max_transient_retries: int = 2,
     ):
         self.providers = providers if providers is not None else default_providers_from_settings()
-        self._client_factory = client_factory or (
-            lambda spec, model: LLMClient(
-                model=model,
-                base_url=spec.base_url,
-                api_key=spec.api_key,
-                reasoning_effort=spec.reasoning_effort,
-            )
-        )
+        self._client_factory = client_factory or self._default_client
         self._ineligible: dict[tuple[str, str], float | None] = {}
         # Why each model is currently set aside, so an empty chain can say so.
         self._exclusion_reason: dict[tuple[str, str], str] = {}
         self.max_transient_retries = max_transient_retries
+
+    def _default_client(self, spec: ProviderSpec, model: str) -> LLMClient:
+        """Build the client for one candidate.
+
+        Wait-or-spill is enabled only when a later provider is configured to
+        receive the spilled call — a drained primary budget should not park a
+        run for minutes when a fallback key exists, but spilling with no target
+        would just fail the call.
+        """
+        spill_after_s = None
+        if settings.LLM_SPILL_WAIT_S > 0:
+            idx = next(
+                (i for i, p in enumerate(self.providers) if p is spec),
+                len(self.providers),
+            )
+            if any(p.configured for p in self.providers[idx + 1 :]):
+                spill_after_s = settings.LLM_SPILL_WAIT_S
+        return LLMClient(
+            model=model,
+            base_url=spec.base_url,
+            api_key=spec.api_key,
+            reasoning_effort=spec.reasoning_effort,
+            spill_after_s=spill_after_s,
+        )
 
     def reset(self) -> None:
         """New run: every model is eligible again."""
@@ -391,6 +420,26 @@ class LLMRouter:
                         retries=1,
                         respect_circuit=False,
                     )
+                except BucketSpillRequired as exc:
+                    # Routing, not failure: the primary's budget is drained
+                    # beyond the spill threshold, so hand the call to the next
+                    # provider without retry/cooldown/ineligibility, and do NOT
+                    # mark the model aside — it stays eligible for the next,
+                    # possibly smaller call.
+                    _log.info(
+                        "%s | %s/%s spilled to next provider (%s)",
+                        tag,
+                        spec.name,
+                        model,
+                        exc,
+                    )
+                    await _log_call(
+                        "spilled", stage, paper_id, spec.name, model,
+                        int((time.monotonic() - started) * 1000), tries,
+                        input_chars=input_chars,
+                        bucket_wait_ms=_bucket_wait_ms(client),
+                    )
+                    break
                 except Exception as exc:  # noqa: BLE001
                     category = classify_failure(exc)
                     attempts_log.append(
@@ -417,6 +466,7 @@ class LLMRouter:
                             "failed", stage, paper_id, spec.name, model,
                             latency, tries, category=category.value,
                             input_chars=input_chars,
+                            bucket_wait_ms=_bucket_wait_ms(client),
                         )
                         break
                     if action == "shrink":
@@ -429,6 +479,7 @@ class LLMRouter:
                             "failed", stage, paper_id, spec.name, model,
                             latency, tries, category=category.value,
                             input_chars=input_chars,
+                            bucket_wait_ms=_bucket_wait_ms(client),
                         )
                         break
                     transient_tries += 1
@@ -446,6 +497,7 @@ class LLMRouter:
                 await _log_call(
                     "success", stage, paper_id, spec.name, model, latency_ms,
                     tries, input_chars=input_chars, output_chars=_output_chars(result),
+                    bucket_wait_ms=_bucket_wait_ms(client),
                 )
                 return result, {
                     "provider": spec.name,
@@ -504,6 +556,22 @@ class LLMRouter:
                         retries=1,
                         respect_circuit=False,
                     )
+                except BucketSpillRequired as exc:
+                    _log.info(
+                        "%s | %s/%s spilled to next provider (%s)",
+                        tag,
+                        spec.name,
+                        model,
+                        exc,
+                    )
+                    await _log_call(
+                        "spilled", stage, paper_id, spec.name, model,
+                        int((time.monotonic() - started) * 1000),
+                        transient_tries + 1,
+                        input_chars=input_chars,
+                        bucket_wait_ms=_bucket_wait_ms(client),
+                    )
+                    break
                 except Exception as exc:  # noqa: BLE001
                     category = classify_failure(exc)
                     attempts_log.append(
@@ -522,6 +590,7 @@ class LLMRouter:
                             "failed", stage, paper_id, spec.name, model,
                             latency, transient_tries + 1, category=category.value,
                             input_chars=input_chars,
+                            bucket_wait_ms=_bucket_wait_ms(client),
                         )
                         break
                     # complete_text has no shrink callback: treat as next.
@@ -531,6 +600,7 @@ class LLMRouter:
                             "failed", stage, paper_id, spec.name, model,
                             latency, transient_tries + 1, category=category.value,
                             input_chars=input_chars,
+                            bucket_wait_ms=_bucket_wait_ms(client),
                         )
                         break
                     transient_tries += 1
@@ -542,6 +612,7 @@ class LLMRouter:
                     "success", stage, paper_id, spec.name, model, latency_ms,
                     transient_tries + 1, input_chars=input_chars,
                     output_chars=_output_chars(text),
+                    bucket_wait_ms=_bucket_wait_ms(client),
                 )
                 return text, {
                     "provider": spec.name,
