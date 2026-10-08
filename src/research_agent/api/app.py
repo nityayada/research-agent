@@ -10,8 +10,10 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from research_agent.chat import create_chat_service
 from research_agent.config.settings import settings
 from research_agent.discovery.exact_match import (
     ExactMatchProbe,
@@ -29,6 +31,7 @@ from research_agent.llm.client import (
     token_bucket_wait_for_run,
 )
 from research_agent.llm.router import reset_router
+from research_agent.models.schemas import ChatRequest, ChatResponse
 from research_agent.storage import db as store
 from research_agent.utils import timing
 from research_agent.workflows import nodes as workflow_nodes
@@ -281,6 +284,10 @@ def create_app() -> FastAPI:
     app.state.jobs = jobs
     app.state.executor = executor
     app.state.llm_health = {"ok": None, "detail": "not checked yet"}
+    # Topic-scoped chat over completed runs. Own provider chain, own token
+    # bucket, own failure handling — it can never set llm_degraded or touch the
+    # Groq pipeline bucket (see research_agent/chat/).
+    chat_service = create_chat_service()
 
     def _run_job_thread(
         research_id: str,
@@ -593,6 +600,44 @@ def create_app() -> FastAPI:
         insights = job["result"].get("paper_insights", [])
         papers_by_id = {p.paper_id: p for p in job["result"].get("selected_papers", [])}
         return {"insights": [_dump_insight(i, papers_by_id.get(i.paper_id)) for i in insights]}
+
+    @app.post("/research/{research_id}/chat", response_model=ChatResponse)
+    async def research_chat(research_id: str, req: ChatRequest) -> ChatResponse:
+        """Topic-scoped question answering over a completed run's selected
+        papers. Off the pipeline graph: uses its own provider chain, bucket,
+        and failure handling, and never sets llm_degraded."""
+        job = _get_job(research_id)
+        if job["status"] != "completed" or not job["result"]:
+            raise HTTPException(
+                status_code=409, detail=f"job not completed (status={job['status']})"
+            )
+        question = req.question.strip()
+        if not question:
+            raise HTTPException(status_code=422, detail="question must not be blank")
+        if len(question) > settings.CHAT_MAX_QUESTION_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"question too long "
+                    f"(max {settings.CHAT_MAX_QUESTION_CHARS} characters)"
+                ),
+            )
+        result = job["result"]
+        response = await chat_service.chat(
+            research_id,
+            question,
+            list(req.history or []),
+            papers=list(result.get("selected_papers", [])),
+            insights=list(result.get("paper_insights", [])),
+        )
+        if (
+            response.state.value == "unavailable"
+            and response.reason == "rate_limited"
+        ):
+            # The rate-limited body IS a ChatResponse (state/reason/answer), not
+            # a {"detail": ...} envelope, so the client has one shape to read.
+            return JSONResponse(status_code=429, content=response.model_dump())
+        return response
 
     def _retry_set(result: dict) -> tuple[list, list]:
         """Papers whose analysis can be retried from stored documents vs

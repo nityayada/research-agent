@@ -440,3 +440,40 @@ export function getFigures(researchId: string, paperId: string): Promise<Figures
 export function getPapers(researchId: string): Promise<PapersResponse> {
   return request<PapersResponse>(`/research/${researchId}/papers`);
 }
+
+export type ChatState = "answered" | "out_of_scope" | "not_in_papers" | "unavailable";
+
+export interface ChatCitation {
+  index: number;
+  chunk_id: string;
+  paper_id: string;
+  title: string;
+  section?: string | null;
+  page?: number | null;
+  quote?: string | null;
+}
+
+export interface ChatTurn {
+  question: string;
+  answer: string;
+}
+
+export interface ChatResponse {
+  state: ChatState;
+  answer: string;
+  citations: ChatCitation[];
+  retrieved_chunk_ids: string[];
+  reason?: string | null;
+  warnings: string[];
+}
+
+export function postChat(
+  researchId: string,
+  question: string,
+  history: ChatTurn[] = []
+): Promise<ChatResponse> {
+  return request<ChatResponse>(`/research/${researchId}/chat`, {
+    method: "POST",
+    body: JSON.stringify({ question, history }),
+  });
+}

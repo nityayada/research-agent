@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import LandscapeView from "@/components/Landscape";
 import Notice from "@/components/Notice";
 import ResearchProgress from "@/components/ResearchProgress";
+import ResearchChat from "@/components/ResearchChat";
 import CopyButton from "@/components/CopyButton";
 import {
   getLandscape,
@@ -259,6 +260,9 @@ export default function ResearchPage() {
 
       {landscape && !isEmpty && !noRelevantPapers && (
         <LandscapeView landscape={landscape} researchId={id} />
+      )}
+      {status?.status === "completed" && landscape && !isEmpty && !noRelevantPapers && (
+        <ResearchChat researchId={id} enabled={status.status === "completed"} />
       )}
     </div>
   );

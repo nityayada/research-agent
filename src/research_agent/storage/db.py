@@ -639,6 +639,36 @@ def load_extraction(session, paper_id: str, extractor_version: str) -> dict | No
     }
 
 
+def get_paper_chunks(session, paper_id: str) -> list[dict]:
+    """The stored chunks of one paper, ordered, as plain dicts.
+
+    A read-only view for retrieval (research chat). It deliberately does not
+    pull the full extraction off the ``papers`` row (full text + figures +
+    JSON blobs): chat only needs the chunk text + attribution, so it pays for
+    exactly that. Reuses the same ordering as ``load_extraction`` so the two
+    views never disagree about chunk order.
+    """
+    rows = (
+        session.query(PaperChunkModel)
+        .filter_by(paper_id=paper_id)
+        .order_by(PaperChunkModel.chunk_order)
+        .all()
+    )
+    return [
+        {
+            "chunk_id": c.chunk_id,
+            "paper_id": c.paper_id,
+            "text": c.text,
+            "page": c.page,
+            "section": c.section,
+            "order": c.chunk_order,
+            "char_start": c.char_start,
+            "char_end": c.char_end,
+        }
+        for c in rows
+    ]
+
+
 def import_parsed_json(
     session, paper_id: str, title: str, record: dict, extractor_version: str
 ) -> bool:

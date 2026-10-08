@@ -701,3 +701,75 @@ class ResearchState(BaseModel):
     errors: list[str] = Field(default_factory=list)
     run_id: str | None = None
     run_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChatState(str, Enum):
+    """The honest outcome of one question against a completed run.
+
+    ``answered`` is the only state that implies the model spoke. The other
+    three are deterministic gates or failure states and must never read as a
+    model answer.
+    """
+
+    ANSWERED = "answered"
+    # Question is off-topic for the run's corpus (fails the paper-level gate).
+    OUT_OF_SCOPE = "out_of_scope"
+    # Question is on-topic but the selected papers carry no supporting text
+    # (fails the chunk-level gate).
+    NOT_IN_PAPERS = "not_in_papers"
+    # Could not answer: provider failure, no corpus to retrieve from, or the
+    # response failed validation. `reason` says which.
+    UNAVAILABLE = "unavailable"
+
+
+class ChatFailureReason(str, Enum):
+    """Why a question landed on ``unavailable`` (or was refused by the API).
+
+    Kept machine-readable so the UI can show the right message instead of
+    guessing, and so an operator can tell a spent key from a dead model from an
+    empty corpus.
+    """
+
+    RATE_LIMITED = "rate_limited"
+    LLM_ERROR = "llm_error"
+    INVALID_REQUEST = "invalid_request"
+    NO_CORPUS = "no_corpus"
+    INVALID_ANSWER = "invalid_answer"
+
+
+class ChatCitation(BaseModel):
+    """One validated evidence anchor for an answer sentence.
+
+    Only the model supplies ``chunk_id`` (+ optional ``quote``); the paper
+    metadata (title/section/page) is attached server-side from the retrieved
+    record, never trusted from the model.
+    """
+
+    index: int
+    chunk_id: str
+    paper_id: str
+    title: str = ""
+    section: str | None = None
+    page: int | None = None
+    # A short span the model claims this sentence came from; must occur
+    # verbatim in the cited chunk or the citation is dropped.
+    quote: str | None = None
+
+
+class ChatTurn(BaseModel):
+    question: str
+    answer: str
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    history: list[ChatTurn] = Field(default_factory=list)
+
+
+class ChatResponse(BaseModel):
+    state: ChatState
+    answer: str = ""
+    citations: list[ChatCitation] = Field(default_factory=list)
+    retrieved_chunk_ids: list[str] = Field(default_factory=list)
+    reason: str | None = None
+    warnings: list[str] = Field(default_factory=list)

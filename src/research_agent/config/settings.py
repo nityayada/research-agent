@@ -166,6 +166,39 @@ class Settings(BaseSettings):
     # target actually exists; the last provider still waits.
     LLM_SPILL_WAIT_S: float = 15.0
 
+    # --- Research chat (topic-scoped Q&A over a completed run) -------------
+    # Off the pipeline by design: chat has its own provider chain, its own token
+    # bucket, and its own failure handling. It must never read the Groq pipeline
+    # bucket and must never set `llm_degraded`, so a user's question cannot burn
+    # or distort pipeline quota/health signals.
+    #
+    # Values default to the secondary (NVIDIA) provider: that endpoint already
+    # owns a separate key and was latency-verified for chat (nemotron-3-super
+    # ~1.1s mean with thinking disabled; gpt-oss-20b ~2.0s with reasoning low).
+    CHAT_BASE_URL: str = ""
+    CHAT_MODEL: str = "nvidia/nemotron-3-super-120b-a12b"
+    CHAT_FALLBACK_MODELS: str = "openai/gpt-oss-20b"
+    CHAT_API_KEY: str | None = None
+    # Chat answers are short and must not eat a long reasoning preamble, so the
+    # output cap is well below the pipeline's extraction budget.
+    CHAT_MAX_OUTPUT_TOKENS: int = 512
+    CHAT_MAX_QUESTION_CHARS: int = 500
+    # Follow-up rewrites look back at the last N turns to resolve pronouns.
+    CHAT_MAX_TURNS: int = 6
+    # How many top-scoring chunks/abstract blocks are offered as evidence.
+    CHAT_RETRIEVE_K: int = 8
+    # Absolute MiniLM cosine gate (0..1) on the best retrieval hit. Below this
+    # the question is refused WITHOUT an LLM call: off-topic questions are
+    # out_of_scope, on-topic-but-unsupported ones are not_in_papers.
+    CHAT_MIN_RETRIEVAL_SCORE: float = 0.35
+    # Hard per-run request cap (process-lifetime, like the topic idempotency
+    # index). Exceeding it surfaces "chat is rate-limited", never a quota hint.
+    CHAT_RATE_LIMIT_PER_RUN: int = 20
+    CHAT_REQUEST_TIMEOUT: float = 60.0
+    # Ceiling on packed chunk text offered to the model in one question, so a
+    # wide corpus cannot crowd out the safety instruction or bloat the prompt.
+    CHAT_CONTEXT_CHARS: int = 12000
+
     # Embeddings
     EMBED_MODEL: str = "all-MiniLM-L6-v2"
 
@@ -284,6 +317,27 @@ class Settings(BaseSettings):
         if self.LLM_API_KEY:
             kwargs["api_key"] = self.LLM_API_KEY
         return kwargs
+
+    @property
+    def chat_base_url(self) -> str:
+        """Chat's own endpoint. Falls back to the secondary (NVIDIA) provider
+        so the feature works without a real second .env rewrite — the key is
+        already there and this endpoint was latency-verified for chat."""
+        return (self.CHAT_BASE_URL or self.LLM_SECONDARY_BASE_URL or "").rstrip("/")
+
+    @property
+    def chat_api_key(self) -> str | None:
+        return self.CHAT_API_KEY or self.LLM_SECONDARY_API_KEY
+
+    @property
+    def chat_model_chain(self) -> list[str]:
+        """Primary + fallbacks, deduplicated, in configured order."""
+        chain: list[str] = []
+        for raw in [self.CHAT_MODEL, *self.CHAT_FALLBACK_MODELS.split(",")]:
+            model = raw.strip()
+            if model and model not in chain:
+                chain.append(model)
+        return chain
 
 
 settings = Settings()
